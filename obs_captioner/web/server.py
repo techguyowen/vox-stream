@@ -184,6 +184,8 @@ class WebOverlayServer:
             response.headers["Access-Control-Allow-Origin"] = "*"
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
             response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key"
+            if request.method in ("GET", "HEAD") and request.path.startswith("/static/") and "Cache-Control" not in response.headers:
+                response.headers["Cache-Control"] = "no-cache"
             return response
 
         self.app = web.Application(middlewares=[cors_middleware])

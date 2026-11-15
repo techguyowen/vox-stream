@@ -1,4 +1,4 @@
-const CACHE_NAME = 'voxstream-cache-v16';
+const CACHE_NAME = 'voxstream-cache-v18';
 const PRECACHE_ASSETS = [
   '/display',
   '/dashboard',
@@ -23,6 +23,16 @@ const PRECACHE_ASSETS = [
   '/static/dashboard.js',
   '/static/style.css',
   '/static/overlay.js',
+  '/static/display.css',
+  '/static/display-state.js',
+  '/static/display-i18n.js',
+  '/static/display-renderer.js',
+  '/static/display-features.js',
+  '/static/display-settings.js',
+  '/static/display-ws.js',
+  '/static/fonts/OpenDyslexic-Regular.woff',
+  '/static/fonts/OpenDyslexic-Bold.woff',
+  '/static/fonts/OpenDyslexic-Italic.woff',
   'https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@400;600;700;800;900&family=JetBrains+Mono:wght@400;700&family=Lora:ital,wght@0,600;0,700;1,400&family=Montserrat:wght@600;700;800;900&family=Open+Sans:wght@400;600;700;800&family=Oswald:wght@500;600;700&family=Poppins:wght@600;700;800&family=Roboto:wght@400;500;700;900&display=swap'
 ];
 
@@ -61,8 +71,11 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Network-First with Cache Fallback for pages and static assets
+  // Same-origin requests always revalidate with the server so updated
+  // static JS/CSS never serve from stale HTTP heuristic cache.
+  const fetchOptions = url.origin === self.location.origin ? { cache: 'no-cache' } : {};
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, fetchOptions)
       .then((response) => {
         if (response.status === 200 && event.request.method === 'GET') {
           const resClone = response.clone();
@@ -70,6 +83,6 @@ self.addEventListener('fetch', (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() => caches.match(event.request).then((cached) => cached || caches.match(event.request, { ignoreSearch: true })))
   );
 });

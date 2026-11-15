@@ -209,10 +209,20 @@ class TestDisplayBionicReading(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.html = (
-            Path(__file__).parent
-            / "obs_captioner" / "web" / "static" / "display.html"
-        ).read_text(encoding="utf-8")
+        static_dir = Path(__file__).parent / "obs_captioner" / "web" / "static"
+        cls.html = "\n".join(
+            (static_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "display.html",
+                "display.css",
+                "display-state.js",
+                "display-i18n.js",
+                "display-renderer.js",
+                "display-features.js",
+                "display-settings.js",
+                "display-ws.js",
+            )
+        )
 
     def test_bionic_active_class_toggled_on_body(self):
         self.assertIn(
@@ -244,6 +254,81 @@ class TestDisplayBionicReading(unittest.TestCase):
     def test_custom_preview_renders_bionic_sample(self):
         self.assertIn("paintPreviewLine", self.html)
         self.assertIn("formatBionicReading(sampleText)", self.html)
+
+
+class TestDisplayTopBarAndPwa(unittest.TestCase):
+    """Top-bar icon buttons stay visible when labels hide (<=768px) and PWA precache stays complete."""
+
+    TOP_BAR_BUTTON_IDS = (
+        "btnOpenTutorial",
+        "btnHeaderPwaInstall",
+        "btnShareDisplay",
+        "btnOpenScriptureReader",
+        "btnOpenSettings",
+        "btnFullscreen",
+        "btnClear",
+        "btnCollapseHeader",
+    )
+
+    DISPLAY_JS_ASSETS = (
+        "/static/display-state.js",
+        "/static/display-i18n.js",
+        "/static/display-renderer.js",
+        "/static/display-features.js",
+        "/static/display-settings.js",
+        "/static/display-ws.js",
+    )
+
+    OPEN_DYSLEXIC_FONTS = (
+        "/static/fonts/OpenDyslexic-Regular.woff",
+        "/static/fonts/OpenDyslexic-Bold.woff",
+        "/static/fonts/OpenDyslexic-Italic.woff",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        import re
+
+        cls._re = re
+        static_dir = Path(__file__).parent / "obs_captioner" / "web" / "static"
+        cls.display_html = (static_dir / "display.html").read_text(encoding="utf-8")
+        cls.display_css = (static_dir / "display.css").read_text(encoding="utf-8")
+        cls.sw_js = (static_dir / "sw.js").read_text(encoding="utf-8")
+
+    def _button_inner_html(self, button_id):
+        match = self._re.search(
+            r'<button[^>]*\bid="' + self._re.escape(button_id) + r'"[^>]*>(.*?)</button>',
+            self.display_html,
+            self._re.DOTALL,
+        )
+        self.assertIsNotNone(match, f"button #{button_id} missing from display.html")
+        return match.group(1)
+
+    def test_top_bar_buttons_contain_inline_svg_icons(self):
+        for button_id in self.TOP_BAR_BUTTON_IDS:
+            with self.subTest(button=button_id):
+                inner = self._button_inner_html(button_id)
+                self.assertIn("<svg", inner, f"button #{button_id} has no inline <svg> icon")
+
+    def test_top_bar_svg_icons_never_shrink(self):
+        self.assertIn(".ctrl-btn svg", self.display_css)
+        self.assertIn("flex-shrink: 0;", self.display_css)
+
+    def test_sw_precaches_display_pwa_assets(self):
+        for asset in ("/display", "/manifest-display.json", "/static/display.css"):
+            with self.subTest(asset=asset):
+                self.assertIn(f"'{asset}'", self.sw_js)
+        for asset in self.DISPLAY_JS_ASSETS:
+            with self.subTest(asset=asset):
+                self.assertIn(f"'{asset}'", self.sw_js)
+        for asset in self.OPEN_DYSLEXIC_FONTS:
+            with self.subTest(asset=asset):
+                self.assertIn(f"'{asset}'", self.sw_js)
+
+    def test_sw_revalidates_and_falls_back_ignoring_search(self):
+        self.assertIn("url.origin === self.location.origin", self.sw_js)
+        self.assertIn("{ cache: 'no-cache' }", self.sw_js)
+        self.assertIn("ignoreSearch: true", self.sw_js)
 
 
 class TestContentFilterCRUD(unittest.TestCase):
@@ -1616,6 +1701,20 @@ class TestServerEndpoints(AioHTTPTestCase):
         resp = await self.client.request('GET', '/display')
         self.assertEqual(resp.status, 200)
         text = await resp.text()
+        # display.html links its CSS/JS as static assets; fetch each (must serve
+        # 200) and assert against the full bundle.
+        for asset in (
+            '/static/display.css',
+            '/static/display-state.js',
+            '/static/display-i18n.js',
+            '/static/display-renderer.js',
+            '/static/display-features.js',
+            '/static/display-settings.js',
+            '/static/display-ws.js',
+        ):
+            asset_resp = await self.client.request('GET', asset)
+            self.assertEqual(asset_resp.status, 200, asset)
+            text += '\n' + await asset_resp.text()
         self.assertIn('stageContainer', text)
         self.assertIn('btnScrollBottom', text)
         self.assertIn('.transcript-content::before', text)
@@ -1628,6 +1727,31 @@ class TestServerEndpoints(AioHTTPTestCase):
         self.assertEqual(resp.headers.get('Service-Worker-Allowed'), '/')
         text = await resp.text()
         self.assertIn('CACHE_NAME', text)
+
+    async def test_display_pwa_assets_serve_and_revalidate(self):
+        resp = await self.client.request('GET', '/manifest-display.json')
+        self.assertEqual(resp.status, 200)
+        manifest = await resp.json()
+        icons = [icon.get('src', '') for icon in manifest.get('icons', [])]
+        self.assertTrue(icons)
+        for icon_src in icons:
+            with self.subTest(icon=icon_src):
+                icon_resp = await self.client.request('GET', icon_src)
+                self.assertEqual(icon_resp.status, 200, icon_src)
+        css_resp = await self.client.request('GET', '/static/display.css')
+        self.assertEqual(css_resp.status, 200)
+        self.assertIn('no-cache', css_resp.headers.get('Cache-Control', ''))
+        for asset in (
+            '/static/display-state.js',
+            '/static/display-i18n.js',
+            '/static/display-renderer.js',
+            '/static/display-features.js',
+            '/static/display-settings.js',
+            '/static/display-ws.js',
+        ):
+            with self.subTest(asset=asset):
+                asset_resp = await self.client.request('GET', asset)
+                self.assertEqual(asset_resp.status, 200, asset)
 
     async def test_bulk_vocab_api(self):
         resp = await self.client.request('POST', '/api/vocabulary/bulk', json={
@@ -6347,7 +6471,19 @@ class TestCaptionTextLossJsGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         static_dir = Path(__file__).parent / "obs_captioner" / "web" / "static"
-        cls.display = (static_dir / "display.html").read_text(encoding="utf-8")
+        cls.display = "\n".join(
+            (static_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "display.html",
+                "display.css",
+                "display-state.js",
+                "display-i18n.js",
+                "display-renderer.js",
+                "display-features.js",
+                "display-settings.js",
+                "display-ws.js",
+            )
+        )
         cls.overlay = (static_dir / "overlay.js").read_text(encoding="utf-8")
         cls.dashboard = (static_dir / "dashboard.js").read_text(encoding="utf-8")
 
@@ -6402,10 +6538,20 @@ class TestDisplayUiLocalization(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.display = (
-            Path(__file__).parent
-            / "obs_captioner" / "web" / "static" / "display.html"
-        ).read_text(encoding="utf-8")
+        static_dir = Path(__file__).parent / "obs_captioner" / "web" / "static"
+        cls.display = "\n".join(
+            (static_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "display.html",
+                "display.css",
+                "display-state.js",
+                "display-i18n.js",
+                "display-renderer.js",
+                "display-features.js",
+                "display-settings.js",
+                "display-ws.js",
+            )
+        )
 
     def test_apply_ui_language_present(self):
         self.assertIn("UI_LOCALIZATIONS", self.display)
