@@ -22,6 +22,10 @@ const Prefs = {
         try { localStorage.removeItem(key); } catch {}
     }
 };
+const DEFAULT_PREFS = {
+    headerCollapsed: false
+};
+const HEADER_COLLAPSED_PREF_KEY = 'voxstream_display_header_collapsed';
 const TIMING = {
     PROSODY_PAUSE_MS: 1500,
     IDLE_PAUSE_MARKER_MS: 4000,
@@ -29,7 +33,13 @@ const TIMING = {
     INTERIM_GATE_STABILIZE_MS: 300,
     RECONNECT_INITIAL_MS: 2000,
     RECONNECT_MAX_MS: 10000,
-    TOAST_DURATION_MS: 1200
+    TOAST_DURATION_MS: 1200,
+    IDLE_RELOAD_QUIET_MS: 20000,
+    IDLE_RELOAD_HIDDEN_QUIET_MS: 5000,
+    IDLE_RELOAD_USER_QUIET_MS: 10000,
+    IDLE_RELOAD_COOLDOWN_MS: 60000,
+    SW_UPDATE_CHECK_MS: 300000,
+    IDLE_RELOAD_POLL_MS: 5000
 };
 // Screen & State
 const isMobile = window.innerWidth <= 768;
@@ -50,9 +60,16 @@ let finalSentences = [];
 let interimText = "";
 let lastSeenSeq = 0;
 let lastFinalUtteranceId = 0;
+let lastHistoryId = 0;
 let lastInterimUtteranceId = 0;
 let interimGen = 0;
 let captionTranslateChain = Promise.resolve();
+let hasFullHistoryLoaded = false;
+let historyLoadedLang = currentLang;
+let awaitingLangSnapshot = false;
+let forceSyncInFlight = false;
+let forceSyncToken = 0;
+let pendingReconnectSnapshot = null;
 let lastFinalTextAt = 0;
 let pendingInterimText = null;
 let interimRafPending = false;
@@ -66,6 +83,9 @@ let isScriptureOverlayEnabled = true;
 
 // 📖 Readability Enhancements state
 let lastFinalAppendedAt = 0;
+let lastCaptionActivityAt = Date.now();
+let lastAudioActivityAt = 0;
+let lastUserActivityAt = Date.now();
 let paragraphStartIndices = new Set();
 let paragraphStartFlags = [];
 let missedSentencesWhileScrolledUp = 0;

@@ -6,7 +6,7 @@ from collections import deque
 import logging
 import re
 import time
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from ..church_lexicon import ChurchLexiconFormatter
 from ..config import AppConfig
@@ -52,6 +52,7 @@ class CaptionSink:
         twitch_bot: Optional[TwitchCaptionBot] = None,
         is_paused=None,
         subtitle_recorder=None,
+        translator: Optional[SubtitleTranslator] = None,
     ):
         self.config = config
         self.obs_client = obs_client
@@ -68,13 +69,18 @@ class CaptionSink:
             church_name=church_name,
         )
         self.content_filter = ContentFilter(config.censor, church_mode=church_mode)
-        self.translator = SubtitleTranslator(
-            config.translation,
-            api_key_resolver=lambda: (
-                getattr(getattr(self, "config", config).gemini_live, "api_key", "")
-                or getattr(getattr(self, "config", config).summary, "gemini_api_key", "")
-            ),
-        )
+        if translator is not None:
+            self.translator = translator
+            self._owns_translator = False
+        else:
+            self.translator = SubtitleTranslator(
+                config.translation,
+                api_key_resolver=lambda: (
+                    getattr(getattr(self, "config", config).gemini_live, "api_key", "")
+                    or getattr(getattr(self, "config", config).summary, "gemini_api_key", "")
+                ),
+            )
+            self._owns_translator = True
         self.history = history or TranscriptHistory()
         self.twitch_bot = twitch_bot
         self._last_caption_time = 0.0
@@ -150,13 +156,22 @@ class CaptionSink:
             church_name=church_name,
         )
         self.content_filter = ContentFilter(new_config.censor, church_mode=church_mode)
-        self.translator = SubtitleTranslator(
-            new_config.translation,
-            api_key_resolver=lambda: (
-                getattr(new_config.gemini_live, "api_key", "")
-                or getattr(new_config.summary, "gemini_api_key", "")
-            ),
-        )
+        if getattr(self, "_owns_translator", True):
+            old_translator = getattr(self, "translator", None)
+            if old_translator is not None and hasattr(old_translator, "close"):
+                try:
+                    old_translator.close()
+                except Exception as e:
+                    logger.debug(f"Error closing previous translator on config update: {e}")
+            self.translator = SubtitleTranslator(
+                new_config.translation,
+                api_key_resolver=lambda: (
+                    getattr(new_config.gemini_live, "api_key", "")
+                    or getattr(new_config.summary, "gemini_api_key", "")
+                ),
+            )
+        elif getattr(self, "translator", None) is not None:
+            self.translator.config = new_config.translation
         self._init_boundary_stitches()
 
     def _enqueue_obs_text(self, source_name: str, text: str, is_final: bool):
@@ -237,6 +252,16 @@ class CaptionSink:
                 setattr(self, task_name, None)
         self._obs_text_queue.clear()
         self._obs_cea_queue.clear()
+        if self.history and hasattr(self.history, "flush_disk"):
+            try:
+                self.history.flush_disk()
+            except Exception as e:
+                logger.debug(f"Error flushing history on sink stop: {e}")
+        if getattr(self, "_owns_translator", False) and self.translator and hasattr(self.translator, "close"):
+            try:
+                self.translator.close()
+            except Exception as e:
+                logger.debug(f"Error closing translator on sink stop: {e}")
 
     def close(self):
         if self._auto_clear_task and not self._auto_clear_task.done():
@@ -249,6 +274,25 @@ class CaptionSink:
                 setattr(self, task_name, None)
         self._obs_text_queue.clear()
         self._obs_cea_queue.clear()
+        if self.history and hasattr(self.history, "flush_disk"):
+            try:
+                self.history.flush_disk()
+            except Exception as e:
+                logger.debug(f"Error flushing history on sink close: {e}")
+        if getattr(self, "_owns_translator", False) and self.translator and hasattr(self.translator, "close"):
+            try:
+                self.translator.close()
+            except Exception as e:
+                logger.debug(f"Error closing translator on sink close: {e}")
+
+    def _format_sidecar_text(self, clean_text: str, display_text: str, translated_text: Optional[str]) -> str:
+        """Format dual-subtitle text for sidecar (.srt/.vtt) recording without polluting HistoryEntry.text."""
+        if translated_text and getattr(self.config.translation, "enabled", False):
+            dual_fmt = getattr(self.config.translation, "dual_subtitle_format", "clean")
+            if dual_fmt == "parentheses":
+                return f"{clean_text} ({translated_text})"
+            return f"{clean_text} / {translated_text}"
+        return display_text
 
     def _attempt_boundary_stitch(self, clean_text: str, prev_final_time: Optional[float] = None) -> Tuple[str, bool]:
         """Stitch mid-word chunk boundary splits and continuing clauses between consecutive utterances."""
@@ -288,7 +332,10 @@ class CaptionSink:
 
                 # Found split boundary! Update last history entry
                 prefix_span = tail_match.span()
-                last_entry.text = last_text[:prefix_span[0]] + stitched_word + ("." if last_text.endswith(".") else "")
+                self.history.update_entry(
+                    last_entry,
+                    text=last_text[:prefix_span[0]] + stitched_word + ("." if last_text.endswith(".") else ""),
+                )
 
                 # Remainder of new chunk
                 remainder = clean_new[head_match.end():].strip()
@@ -363,9 +410,11 @@ class CaptionSink:
             total_words = len(last_text.split()) + len(tokens_new)
 
             if starts_continuing and prev_not_terminal and total_words <= max_sentence_words:
-                last_entry.text = f"{last_text.rstrip('. ')} {clean_new}"
-                if hasattr(last_entry, "end_time"):
-                    last_entry.end_time = now
+                self.history.update_entry(
+                    last_entry,
+                    text=f"{last_text.rstrip('. ')} {clean_new}",
+                    end_time=now if hasattr(last_entry, "end_time") else None,
+                )
                 return "", True
 
         # 4. Dangling function-word tail + 1-2 word fragment sentence ('through the.' + 'Dough.')
@@ -377,9 +426,11 @@ class CaptionSink:
                 # Special case: "uniquely" + "About, ..." stitches "about," onto the previous entry
                 if tail == "uniquely" and clean_new.startswith("About,"):
                     stripped_prev = last_text.rstrip(trail_chars)
-                    last_entry.text = f"{stripped_prev} about,"
-                    if hasattr(last_entry, "end_time"):
-                        last_entry.end_time = now
+                    self.history.update_entry(
+                        last_entry,
+                        text=f"{stripped_prev} about,",
+                        end_time=now if hasattr(last_entry, "end_time") else None,
+                    )
                     remainder = clean_new[len("About,"):].strip()
                     if remainder:
                         return remainder[0].upper() + remainder[1:], False
@@ -416,9 +467,11 @@ class CaptionSink:
                         head = first[0][:1].lower() + first[0][1:]
                     frag_body = head + (" " + first[1] if len(first) > 1 else "")
                     stripped_prev = last_text.rstrip(trail_chars)
-                    last_entry.text = f"{stripped_prev} {frag_body}{frag_end}"
-                    if hasattr(last_entry, "end_time"):
-                        last_entry.end_time = now
+                    self.history.update_entry(
+                        last_entry,
+                        text=f"{stripped_prev} {frag_body}{frag_end}",
+                        end_time=now if hasattr(last_entry, "end_time") else None,
+                    )
                     remainder = clean_new[frag_match.end():].strip()
                     if remainder:
                         return remainder[0].upper() + remainder[1:], False
@@ -452,12 +505,22 @@ class CaptionSink:
                             orphan_head = orphan_first_parts[0][:1].lower() + orphan_first_parts[0][1:]
                         orphan_frag_body = orphan_head + (" " + orphan_first_parts[1] if len(orphan_first_parts) > 1 else "")
                         orphan_stripped_prev = last_entry.text.rstrip(trail_chars)
-                        last_entry.text = f"{orphan_stripped_prev} {orphan_frag_body}{orphan_frag_end}"
-                        if hasattr(last_entry, "end_time"):
-                            last_entry.end_time = now
+                        self.history.update_entry(
+                            last_entry,
+                            text=f"{orphan_stripped_prev} {orphan_frag_body}{orphan_frag_end}",
+                            end_time=now if hasattr(last_entry, "end_time") else None,
+                        )
                         return orphan_remainder[0].upper() + orphan_remainder[1:], False
 
         return clean_text, False
+
+    @staticmethod
+    def _attach_history_id(payload: dict, entry: Any) -> dict:
+        """Attach persistent HistoryEntry.id separately from process-scoped utterance_id."""
+        entry_id = getattr(entry, "id", None) if entry is not None else None
+        if isinstance(entry_id, int) and not isinstance(entry_id, bool) and entry_id > 0:
+            payload["history_id"] = entry_id
+        return payload
 
     def _stamp_payload(self, payload: dict, utterance_id: int) -> dict:
         """Attach monotonic seq / utterance ids so clients can drop stale out-of-order messages."""
@@ -639,7 +702,11 @@ class CaptionSink:
                     prev_text = prev_entry.text
                     if (prev_text.count('"') % 2 == 1 or prev_text.count("'") % 2 == 1) and re.search(r'["\'”’]', clean_text):
                         quote_char = '"' if prev_text.count('"') % 2 == 1 else "'"
-                        prev_entry.text = prev_text.rstrip(".,?!;:… ") + "." + quote_char
+                        self.history.update_entry(
+                            prev_entry,
+                            text=prev_text.rstrip(".,?!;:… ") + "." + quote_char,
+                            schedule_rewrite=True,
+                        )
 
                     self._utterance_active = False
                     self._sentence_start_time = time.time()
@@ -677,7 +744,11 @@ class CaptionSink:
                     sub_prev_text = sub_prev_entry.text
                     if (sub_prev_text.count('"') % 2 == 1 or sub_prev_text.count("'") % 2 == 1) and re.search(r'["\'”’]', clean_text):
                         sub_quote_char = '"' if sub_prev_text.count('"') % 2 == 1 else "'"
-                        sub_prev_entry.text = sub_prev_text.rstrip(".,?!;:… ") + "." + sub_quote_char
+                        self.history.update_entry(
+                            sub_prev_entry,
+                            text=sub_prev_text.rstrip(".,?!;:… ") + "." + sub_quote_char,
+                            schedule_rewrite=True,
+                        )
 
                     self._utterance_active = False
                     self._sentence_start_time = time.time()
@@ -722,38 +793,36 @@ class CaptionSink:
                     else:
                         display_text = clean_text
 
-                    recorded_text = clean_text
-                    if translated_text and getattr(self.config.translation, "enabled", False):
-                        dual_fmt = getattr(self.config.translation, "dual_subtitle_format", "clean")
-                        if dual_fmt == "parentheses":
-                            recorded_text = f"{clean_text} ({translated_text})"
-                        else:
-                            recorded_text = f"{clean_text} / {translated_text}"
-
-                    prev_entry.text = recorded_text
-                    prev_entry.end_time = now
-                    prev_entry.is_censored = was_censored
+                    self.history.update_entry(
+                        prev_entry,
+                        text=clean_text,
+                        translated_text=translated_text,
+                        end_time=now,
+                        is_censored=was_censored,
+                        schedule_rewrite=True,
+                    )
                     self._last_final_time = now
                     self._last_final_text = re.sub(r"\s+", " ", clean_text).strip().casefold()
                     self._utterance_active = False
                     self._sentence_start_time = now
 
                     if self.web_server:
+                        ext_payload = self._attach_history_id(
+                            {
+                                "text": display_text,
+                                "translated_text": translated_text,
+                                "dual_color": getattr(self.config.translation, "dual_subtitle_color", "#FFD700"),
+                                "dual_scale": getattr(self.config.translation, "dual_subtitle_scale", 0.85),
+                                "dual_format": getattr(self.config.translation, "dual_subtitle_format", "clean"),
+                                "is_final": True,
+                                "is_censored": was_censored,
+                                "timestamp": event.timestamp,
+                                "replace_last": True,
+                            },
+                            prev_entry,
+                        )
                         await self.web_server.broadcast_caption(
-                            self._stamp_payload(
-                                {
-                                    "text": display_text,
-                                    "translated_text": translated_text,
-                                    "dual_color": getattr(self.config.translation, "dual_subtitle_color", "#FFD700"),
-                                    "dual_scale": getattr(self.config.translation, "dual_subtitle_scale", 0.85),
-                                    "dual_format": getattr(self.config.translation, "dual_subtitle_format", "clean"),
-                                    "is_final": True,
-                                    "is_censored": was_censored,
-                                    "timestamp": event.timestamp,
-                                    "replace_last": True,
-                                },
-                                utterance_id,
-                            )
+                            self._stamp_payload(ext_payload, utterance_id)
                         )
 
                     if self.obs_client:
@@ -772,7 +841,7 @@ class CaptionSink:
 
                     if self.subtitle_recorder and getattr(self.subtitle_recorder, "is_recording", False):
                         self.subtitle_recorder.update_last_caption(
-                            recorded_text if getattr(self.config.translation, "enabled", False) and translated_text else display_text,
+                            self._format_sidecar_text(clean_text, display_text, translated_text),
                             end_time=now,
                         )
 
@@ -802,33 +871,65 @@ class CaptionSink:
                 last_entry = self.history.entries[-1]
                 updated_text = last_entry.text
                 self._last_final_text = re.sub(r"\s+", " ", updated_text).strip().casefold()
+                entry_edited = prev_entry_text is not None and updated_text != prev_entry_text
+
+                if entry_edited:
+                    if getattr(self.config.translation, "enabled", False) and updated_text:
+                        disp_text, updated_translated = await self.translator.translate_text(updated_text)
+                    else:
+                        disp_text = updated_text
+                        updated_translated = None
+                    self.history.update_entry(
+                        last_entry,
+                        translated_text=updated_translated,
+                        schedule_rewrite=True,
+                    )
+                else:
+                    disp_text = updated_text
+                    updated_translated = (
+                        getattr(last_entry, "translated_text", None)
+                        if getattr(self.config.translation, "enabled", False)
+                        else None
+                    )
 
                 if self.web_server:
+                    payload = self._attach_history_id(
+                        {
+                            "text": disp_text,
+                            "translated_text": updated_translated,
+                            "is_final": True,
+                            "is_censored": last_entry.is_censored,
+                            "timestamp": event.timestamp,
+                            "replace_last": True,
+                        },
+                        last_entry,
+                    )
+                    if updated_translated is not None:
+                        payload["dual_color"] = getattr(self.config.translation, "dual_subtitle_color", "#FFD700")
+                        payload["dual_scale"] = getattr(self.config.translation, "dual_subtitle_scale", 0.85)
+                        payload["dual_format"] = getattr(self.config.translation, "dual_subtitle_format", "clean")
                     await self.web_server.broadcast_caption(
-                        self._stamp_payload(
-                            {
-                                "text": updated_text,
-                                "translated_text": None,
-                                "is_final": True,
-                                "is_censored": last_entry.is_censored,
-                                "timestamp": event.timestamp,
-                                "replace_last": True,
-                            },
-                            utterance_id,
-                        )
+                        self._stamp_payload(payload, utterance_id)
                     )
 
                 if self.config.obs.update_text_source and self.config.obs.text_source_name:
+                    obs_out_text = disp_text
+                    if updated_translated and getattr(self.config.translation, "enabled", False) and self.config.translation.display_mode == "dual":
+                        dual_fmt = getattr(self.config.translation, "dual_subtitle_format", "clean")
+                        obs_out_text = f"{disp_text}\n({updated_translated})" if dual_fmt == "parentheses" else f"{disp_text}\n{updated_translated}"
                     self._enqueue_obs_text(
                         self.config.obs.text_source_name,
-                        updated_text,
+                        obs_out_text,
                         is_final=True,
                     )
 
                 # Rewrite the sidecar block so the absorbed continuation also
                 # reaches the .srt/.vtt recording instead of being lost there.
                 if self.subtitle_recorder and getattr(self.subtitle_recorder, "is_recording", False):
-                    self.subtitle_recorder.update_last_caption(updated_text, end_time=time.time())
+                    self.subtitle_recorder.update_last_caption(
+                        self._format_sidecar_text(updated_text, disp_text, updated_translated),
+                        end_time=time.time(),
+                    )
 
                 if self.config.overlay.auto_hide_seconds > 0:
                     if self._auto_clear_task:
@@ -838,7 +939,10 @@ class CaptionSink:
                 await asyncio.sleep(0)
                 return
             if prev_entry_text is not None and self.history.entries:
-                _seal_norm = lambda t: re.sub(r"\s*\([^)]*\)$", "", t).rstrip(".,;:… ")
+                text_edited = self.history.entries[-1].text != prev_entry_text
+                if text_edited:
+                    self.history.schedule_rewrite_disk()
+                _seal_norm = lambda t: t.rstrip(".,;:… ")
                 prev_changed = _seal_norm(self.history.entries[-1].text) != _seal_norm(prev_entry_text)
             else:
                 prev_changed = False
@@ -850,28 +954,49 @@ class CaptionSink:
                 # (A seal-only change that merely appends "." is skipped.)
                 corrected_entry = self.history.entries[-1]
                 corrected_text = corrected_entry.text
+                if getattr(self.config.translation, "enabled", False) and corrected_text:
+                    corr_disp, corr_translated = await self.translator.translate_text(corrected_text)
+                else:
+                    corr_disp = corrected_text
+                    corr_translated = None
+                self.history.update_entry(
+                    corrected_entry,
+                    translated_text=corr_translated,
+                    schedule_rewrite=True,
+                )
                 if self.web_server:
+                    corr_payload = self._attach_history_id(
+                        {
+                            "text": corr_disp,
+                            "translated_text": corr_translated,
+                            "is_final": True,
+                            "is_censored": corrected_entry.is_censored,
+                            "timestamp": event.timestamp,
+                            "replace_last": True,
+                        },
+                        corrected_entry,
+                    )
+                    if corr_translated is not None:
+                        corr_payload["dual_color"] = getattr(self.config.translation, "dual_subtitle_color", "#FFD700")
+                        corr_payload["dual_scale"] = getattr(self.config.translation, "dual_subtitle_scale", 0.85)
+                        corr_payload["dual_format"] = getattr(self.config.translation, "dual_subtitle_format", "clean")
                     await self.web_server.broadcast_caption(
-                        self._stamp_payload(
-                            {
-                                "text": corrected_text,
-                                "translated_text": None,
-                                "is_final": True,
-                                "is_censored": corrected_entry.is_censored,
-                                "timestamp": event.timestamp,
-                                "replace_last": True,
-                            },
-                            utterance_id,
-                        )
+                        self._stamp_payload(corr_payload, utterance_id)
                     )
                 if self.config.obs.update_text_source and self.config.obs.text_source_name:
+                    corr_obs = corr_disp
+                    if corr_translated and getattr(self.config.translation, "enabled", False) and self.config.translation.display_mode == "dual":
+                        dual_fmt = getattr(self.config.translation, "dual_subtitle_format", "clean")
+                        corr_obs = f"{corr_disp}\n({corr_translated})" if dual_fmt == "parentheses" else f"{corr_disp}\n{corr_translated}"
                     self._enqueue_obs_text(
                         self.config.obs.text_source_name,
-                        corrected_text,
+                        corr_obs,
                         is_final=True,
                     )
                 if self.subtitle_recorder and getattr(self.subtitle_recorder, "is_recording", False):
-                    self.subtitle_recorder.update_last_caption(corrected_text)
+                    self.subtitle_recorder.update_last_caption(
+                        self._format_sidecar_text(corrected_text, corr_disp, corr_translated)
+                    )
             clean_text = stitched_text
 
         # 4. Live Translation if enabled
@@ -890,6 +1015,7 @@ class CaptionSink:
             display_text = clean_text
 
         # 5. Record to history if finalized
+        entry = None
         if event.is_final and clean_text:
             sentence_start = self._sentence_start_time
             sentence_end = time.time()
@@ -906,7 +1032,7 @@ class CaptionSink:
                 and (sentence_end - prev_final_time) < self._duplicate_final_window
             ):
                 norm_new = re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", clean_text)).strip().casefold()
-                last_base = re.sub(r"\s*\([^)]*\)$", "", self.history.entries[-1].text).strip()
+                last_base = self.history.entries[-1].text.strip()
                 norm_last = re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", last_base)).strip().casefold()
                 if norm_new and norm_new == norm_last:
                     logger.info(f"✓ [FINAL]   [HISTORY DUPLICATE SUPPRESSED] {clean_text}")
@@ -924,18 +1050,12 @@ class CaptionSink:
 
             self._last_final_time = sentence_end
             self._last_final_text = re.sub(r"\s+", " ", clean_text).strip().casefold()
-            recorded_text = clean_text
-            if translated_text and getattr(self.config.translation, "enabled", False):
-                dual_fmt = getattr(self.config.translation, "dual_subtitle_format", "clean")
-                if dual_fmt == "parentheses":
-                    recorded_text = f"{clean_text} ({translated_text})"
-                else:
-                    recorded_text = f"{clean_text} / {translated_text}"
-            self.history.add_entry(
-                text=recorded_text,
+            entry = self.history.add_entry(
+                text=clean_text,
                 start_time=sentence_start,
                 end_time=sentence_end,
                 is_censored=was_censored,
+                translated_text=translated_text,
             )
             self._utterance_active = False
             self._sentence_start_time = sentence_end
@@ -948,8 +1068,7 @@ class CaptionSink:
                     if bible_engine:
                         res = bible_engine.parse_and_lookup_first(clean_text)
                         if not res and len(self.history.entries) >= 2:
-                            prev_raw = self.history.entries[-2].text
-                            prev_text_only = re.sub(r"\s*\([^)]*\)$", "", prev_raw).strip()
+                            prev_text_only = self.history.entries[-2].text.strip()
                             combined = f"{prev_text_only} {clean_text}"
                             if bible_engine.extract_citations_from_text(combined) or bible_engine.parse_and_lookup_first(combined):
                                 lookup_text = combined
@@ -957,8 +1076,7 @@ class CaptionSink:
                         try:
                             from ..bible_engine import BibleEngine
                             if not BibleEngine.extract_citations_from_text(clean_text):
-                                prev_raw = self.history.entries[-2].text
-                                prev_text_only = re.sub(r"\s*\([^)]*\)$", "", prev_raw).strip()
+                                prev_text_only = self.history.entries[-2].text.strip()
                                 combined = f"{prev_text_only} {clean_text}"
                                 if BibleEngine.extract_citations_from_text(combined):
                                     lookup_text = combined
@@ -973,7 +1091,7 @@ class CaptionSink:
             # Synchronized Subtitle Sidecar Recording (.srt / .vtt)
             if self.subtitle_recorder and getattr(self.subtitle_recorder, "is_recording", False):
                 self.subtitle_recorder.add_caption(
-                    text=recorded_text if getattr(self.config.translation, "enabled", False) and translated_text else display_text,
+                    text=self._format_sidecar_text(clean_text, display_text, translated_text),
                     start_time=sentence_start,
                     end_time=sentence_end,
                 )
@@ -988,20 +1106,20 @@ class CaptionSink:
         async def _dispatch_web():
             if self.web_server:
                 try:
+                    web_payload = {
+                        "text": display_text,
+                        "translated_text": translated_text,
+                        "dual_color": getattr(self.config.translation, "dual_subtitle_color", "#FFD700"),
+                        "dual_scale": getattr(self.config.translation, "dual_subtitle_scale", 0.85),
+                        "dual_format": getattr(self.config.translation, "dual_subtitle_format", "clean"),
+                        "is_final": event.is_final,
+                        "is_censored": was_censored,
+                        "timestamp": event.timestamp,
+                    }
+                    if event.is_final:
+                        self._attach_history_id(web_payload, entry)
                     await self.web_server.broadcast_caption(
-                        self._stamp_payload(
-                            {
-                                "text": display_text,
-                                "translated_text": translated_text,
-                                "dual_color": getattr(self.config.translation, "dual_subtitle_color", "#FFD700"),
-                                "dual_scale": getattr(self.config.translation, "dual_subtitle_scale", 0.85),
-                                "dual_format": getattr(self.config.translation, "dual_subtitle_format", "clean"),
-                                "is_final": event.is_final,
-                                "is_censored": was_censored,
-                                "timestamp": event.timestamp,
-                            },
-                            utterance_id,
-                        )
+                        self._stamp_payload(web_payload, utterance_id)
                     )
                 except Exception as e:
                     logger.error(f"Error broadcasting caption to web overlay: {e}", exc_info=True)

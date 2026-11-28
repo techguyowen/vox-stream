@@ -125,9 +125,13 @@ class TestPerfWeb(unittest.IsolatedAsyncioTestCase):
 
         await server.broadcast_caption({"text": "Hallelujah", "is_final": True})
 
-        chain = getattr(server, "_caption_translate_chain", None)
-        if chain:
-            await chain
+        chains = list(getattr(server, "_caption_translate_chains", {}).values())
+        if chains:
+            await asyncio.gather(*chains)
+        else:
+            chain = getattr(server, "_caption_translate_chain", None)
+            if chain:
+                await chain
 
         await asyncio.sleep(0.02)
 
@@ -177,15 +181,16 @@ class TestPerfWeb(unittest.IsolatedAsyncioTestCase):
 
         await asyncio.sleep(0.08)
 
-        self.assertGreaterEqual(len(ws.sent), 2)
-        msg1 = json.loads(ws.sent[0])
-        msg2 = json.loads(ws.sent[1])
+        self.assertEqual(len(ws.sent), 1)
+        msg = json.loads(ws.sent[0])
 
-        self.assertEqual(msg1["type"], "snapshot")
-        self.assertEqual(msg1["lines"][0]["text"], "Line one")
-
-        self.assertEqual(msg2["type"], "snapshot")
-        self.assertEqual(msg2["lines"][0]["text"], "translated_Line one")
+        self.assertEqual(msg["type"], "snapshot")
+        self.assertIs(msg.get("translated"), True)
+        self.assertEqual(msg["lines"][0]["text"], "translated_Line one")
+        self.assertEqual(msg["lines"][1]["text"], "translated_Line two")
+        self.assertIsInstance(msg.get("status"), dict)
+        self.assertIn("display_asset_version", msg["status"])
+        self.assertIn("instance_id", msg["status"])
 
         await server.stop()
 
@@ -230,7 +235,10 @@ class TestPerfWeb(unittest.IsolatedAsyncioTestCase):
         server_caddy = WebOverlayServer(cfg)
 
         req3 = FakeRequest(remote="127.0.0.1", headers={"X-Forwarded-For": "203.0.113.195, 10.0.0.1"})
-        self.assertEqual(server_caddy._client_ip(req3), "203.0.113.195")
+        self.assertEqual(server_caddy._client_ip(req3), "10.0.0.1")
+
+        req3b = FakeRequest(remote="127.0.0.1", headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.195, 10.0.0.1, "})
+        self.assertEqual(server_caddy._client_ip(req3b), "10.0.0.1")
 
         req4 = FakeRequest(remote="::1", headers={"X-Forwarded-For": "198.51.100.42"})
         self.assertEqual(server_caddy._client_ip(req4), "198.51.100.42")

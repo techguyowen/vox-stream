@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -57,6 +58,15 @@ HEALTHY_SESSION_MIN_UPTIME_SEC = 3.0
 STREAM_RECONNECT_INITIAL_DELAY = 2.0
 STREAM_RECONNECT_MAX_DELAY = 15.0
 DISCONNECT_DEDUP_WINDOW_SEC = 5.0
+
+_UNSET = object()
+
+
+@dataclass
+class _TurnStateSnapshot:
+    finalized_turn_prefix: str = ""
+    latest_interim_text: Optional[str] = None
+    turn_spaced_pairs: set[Tuple[str, str]] = field(default_factory=set)
 
 # Session duration thresholds for proactive graceful rotation (Google 600s ceiling)
 SESSION_PREWARM_THRESHOLD_SEC = 505.0   # (~8.4 minutes) start background pre-warm of replacement socket
@@ -1186,6 +1196,14 @@ class GeminiLiveEngine(BaseSTTEngine):
 
         Returns a list of (text, is_final, translated_text) tuples.
         """
+        return self._parse_server_message_impl(data)
+
+    def _parse_server_message_impl(
+        self,
+        data: Dict[str, Any],
+        interim_fallback: Any = _UNSET,
+    ) -> List[ParsedTranscriptTuple]:
+        """Internal parser supporting an isolated interim fallback during socket drain."""
         self._track_usage_metadata(data)
         events: List[ParsedTranscriptTuple] = []
         server_content = data.get("serverContent") or data.get("server_content")
@@ -1268,8 +1286,9 @@ class GeminiLiveEngine(BaseSTTEngine):
             or server_content.get("generation_complete")
             or server_content.get("interrupted")
         )
-        if is_turn_done and not any(ev.is_final for ev in events) and self._latest_interim_text:
-            events.append(ParsedTranscriptTuple(self._latest_interim_text, True, None))
+        fallback_interim = self._latest_interim_text if interim_fallback is _UNSET else interim_fallback
+        if is_turn_done and not any(ev.is_final for ev in events) and fallback_interim:
+            events.append(ParsedTranscriptTuple(fallback_interim, True, None))
 
         return events
 
@@ -1628,11 +1647,14 @@ class GeminiLiveEngine(BaseSTTEngine):
         drain_completed_event: Optional[asyncio.Event] = None,
         send_stream_end: bool = False,
         old_recv_task: Optional[asyncio.Task] = None,
+        drain_interim_text: Optional[str] = None,
+        drain_spaced_pairs: Optional[set[Tuple[str, str]]] = None,
     ) -> None:
         """Send audioStreamEnd (if requested), listen to old_ws for up to 1.0s, parse final inputTranscription, and cleanly close."""
         ev = final_received_event or drain_completed_event
         cb = on_transcript or getattr(self, "_on_transcript", None)
         max_words = max(12, min(80, int(getattr(self.config.audio, "max_sentence_words", 24) or 24)))
+        snapshot_spaced_pairs = set(drain_spaced_pairs) if drain_spaced_pairs else set()
         try:
             if old_recv_task is not None and not old_recv_task.done():
                 old_recv_task.cancel()
@@ -1675,7 +1697,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                         or server_content.get("generation_complete")
                     )
 
-                    events = self.parse_server_message(data)
+                    events = self._parse_server_message_impl(data, interim_fallback=drain_interim_text)
                     suppress_music = getattr(self.config.audio, "suppress_music", True)
                     strict_music = getattr(self.config.audio, "suppress_music_strict", False)
                     for item in events:
@@ -1691,6 +1713,12 @@ class GeminiLiveEngine(BaseSTTEngine):
 
                         if not is_final:
                             continue
+
+                        if text and (drain_interim_text or snapshot_spaced_pairs):
+                            text = _restore_known_interim_spaces(text, drain_interim_text, snapshot_spaced_pairs)
+                            snapshot_spaced_pairs.update(_extract_adjacent_alpha_pairs(text))
+
+                        drain_interim_text = None
 
                         stripped = (
                             _strip_finalized_prefix(text, drain_turn_prefix)
@@ -1931,6 +1959,7 @@ class GeminiLiveEngine(BaseSTTEngine):
         leave every reconnect with no audio) and no queued audio is lost.
         """
         self.is_running = True
+        self._go_away_received = False
         audio_q: asyncio.Queue = asyncio.Queue(maxsize=1500)
         self._audio_q = audio_q
 
@@ -2206,6 +2235,7 @@ class GeminiLiveEngine(BaseSTTEngine):
     ) -> None:
         """Reconnecting Gemini Live session loop fed from a persistent audio queue."""
         self.is_running = True
+        self._go_away_received = False
         self._on_transcript = on_transcript
         model = self.config.gemini_live.model or "gemini-3.5-transcribe-live"
         sample_rate = self.config.audio.sample_rate or 16000
@@ -2257,6 +2287,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                     self._active_ws = active_ws
                     session_start_time = time.monotonic()
                     self.session_start_monotonic = session_start_time
+                    self._go_away_received = False
                     self._reset_turn_state()
                     self.current_ping_ms = handshake_ms
                     if self.on_ping:
@@ -2511,7 +2542,11 @@ class GeminiLiveEngine(BaseSTTEngine):
                                             old_ws = active_ws
                                             old_session = active_session
 
-                                            old_prefix = self._finalized_turn_prefix
+                                            turn_snapshot = _TurnStateSnapshot(
+                                                finalized_turn_prefix=self._finalized_turn_prefix,
+                                                latest_interim_text=self._latest_interim_text,
+                                                turn_spaced_pairs=set(self._turn_spaced_pairs),
+                                            )
 
                                             # 1. Atomic 0ms synchronous pointer swap to new session first
                                             self._active_ws = new_ws
@@ -2547,10 +2582,12 @@ class GeminiLiveEngine(BaseSTTEngine):
                                                     old_session,
                                                     old_ws,
                                                     on_transcript=on_transcript,
-                                                    drain_turn_prefix=old_prefix,
+                                                    drain_turn_prefix=turn_snapshot.finalized_turn_prefix,
                                                     drain_completed_event=drain_completed_event,
                                                     send_stream_end=True,
                                                     old_recv_task=old_recv_subtask,
+                                                    drain_interim_text=turn_snapshot.latest_interim_text,
+                                                    drain_spaced_pairs=turn_snapshot.turn_spaced_pairs,
                                                 )
                                             )
                                             self._drain_tasks.add(drain_t)
@@ -2780,6 +2817,7 @@ class GeminiLiveEngine(BaseSTTEngine):
     async def stop(self) -> None:
         """Stop Gemini Live streaming session cleanly."""
         self.is_running = False
+        self._go_away_received = False
         if self._pump_task is not None and not self._pump_task.done():
             self._pump_task.cancel()
         self._pump_task = None

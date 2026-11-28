@@ -330,6 +330,528 @@ class TestDisplayTopBarAndPwa(unittest.TestCase):
         self.assertIn("{ cache: 'no-cache' }", self.sw_js)
         self.assertIn("ignoreSearch: true", self.sw_js)
 
+    def test_sw_idle_reload_handshake(self):
+        # Fresh precache bytes on install (same-origin only) + on-demand skipWaiting.
+        self.assertIn("voxstream-cache-v19", self.sw_js)
+        self.assertIn("new Request(asset, { cache: 'no-cache' })", self.sw_js)
+        self.assertIn("event.data.type === 'SKIP_WAITING'", self.sw_js)
+
+    def test_pwa_idle_reload_manager_behavior(self):
+        import subprocess
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        static_dir = Path(__file__).parent / "obs_captioner" / "web" / "static"
+        driver = r'''/* Node vm harness: loads the 7 display scripts in order and drives pwaUpdateManager. */
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const staticDir = process.argv[2];
+const failures = [];
+function check(name, cond, extra) {
+  if (cond) {
+    console.log('PASS: ' + name);
+  } else {
+    failures.push(name);
+    console.log('FAIL: ' + name + (extra ? ' :: ' + extra : ''));
+  }
+}
+
+let simNow = 1700000000000;
+const OrigDate = Date;
+function FakeDate(...args) {
+  if (!(this instanceof FakeDate)) return new OrigDate(simNow).toString();
+  return args.length === 0 ? new OrigDate(simNow) : new OrigDate(...args);
+}
+FakeDate.now = () => simNow;
+FakeDate.parse = OrigDate.parse;
+FakeDate.UTC = OrigDate.UTC;
+FakeDate.prototype = OrigDate.prototype;
+
+let timerSeq = 1;
+const activeTimers = new Map();
+function fakeSetTimeout(fn, delay = 0) {
+  const id = timerSeq++;
+  activeTimers.set(id, { id, fn, fireAt: simNow + Math.max(0, Number(delay) || 0), interval: null });
+  return id;
+}
+function fakeSetInterval(fn, delay = 0) {
+  const id = timerSeq++;
+  const ms = Math.max(1, Number(delay) || 1);
+  activeTimers.set(id, { id, fn, fireAt: simNow + ms, interval: ms });
+  return id;
+}
+function fakeClearTimer(id) {
+  activeTimers.delete(id);
+}
+function advanceTimers(ms) {
+  const target = simNow + ms;
+  while (true) {
+    let next = null;
+    for (const t of activeTimers.values()) {
+      if (t.fireAt <= target && (!next || t.fireAt < next.fireAt || (t.fireAt === next.fireAt && t.id < next.id))) {
+        next = t;
+      }
+    }
+    if (!next) break;
+    simNow = next.fireAt;
+    if (next.interval !== null) {
+      next.fireAt = simNow + next.interval;
+    } else {
+      activeTimers.delete(next.id);
+    }
+    next.fn();
+  }
+  simNow = target;
+}
+async function flushMicrotasks() {
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+}
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add(...c) { c.forEach((x) => set.add(x)); },
+    remove(...c) { c.forEach((x) => set.delete(x)); },
+    toggle(c, force) {
+      if (force === undefined) { if (set.has(c)) set.delete(c); else set.add(c); }
+      else if (force) set.add(c); else set.delete(c);
+      return set.has(c);
+    },
+    contains(c) { return set.has(c); },
+  };
+}
+function makeStyle() {
+  const st = { display: '' };
+  st.setProperty = (k, v) => { st[k] = v; };
+  st.removeProperty = (k) => { delete st[k]; };
+  st.getPropertyValue = (k) => st[k] || '';
+  return st;
+}
+function makeElement(tag) {
+  const el = {
+    tagName: (tag || 'div').toUpperCase(), id: '', className: '',
+    style: makeStyle(), classList: makeClassList(),
+    children: [], dataset: {},
+    textContent: '', innerHTML: '', value: '', title: '', href: '',
+    disabled: false, checked: false, lang: '', dir: '', paused: false,
+    parentNode: null, scrollTop: 0, scrollHeight: 0, clientHeight: 0, offsetHeight: 0,
+    _listeners: {},
+    addEventListener(type, fn) { (this._listeners[type] = this._listeners[type] || []).push(fn); },
+    removeEventListener() {},
+    appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+    insertBefore(c) { this.children.push(c); c.parentNode = this; return c; },
+    remove() {
+      if (this.parentNode) {
+        const i = this.parentNode.children.indexOf(this);
+        if (i >= 0) this.parentNode.children.splice(i, 1);
+        this.parentNode = null;
+      }
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    getElementsByClassName() { return []; },
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
+    click() {}, focus() {}, blur() {}, closest() { return null; },
+    scrollIntoView() {}, scrollTo() {}, scrollBy() {},
+    canPlayType() { return ''; },
+    play() { this.paused = false; return Promise.resolve(); },
+    pause() { this.paused = true; },
+  };
+  return el;
+}
+
+function makeStorage() {
+  const store = {};
+  return {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v) { store[k] = String(v); },
+    removeItem(k) { delete store[k]; },
+    clear() { for (const k of Object.keys(store)) delete store[k]; },
+  };
+}
+
+const elementCache = {};
+const documentListeners = {};
+const documentMock = {
+  hidden: false,
+  visibilityState: 'visible',
+  title: 'test',
+  referrer: '',
+  activeElement: null,
+  getElementById(id) {
+    if (!elementCache[id]) { elementCache[id] = makeElement('div'); elementCache[id].id = id; }
+    return elementCache[id];
+  },
+  createElement(tag) { return makeElement(tag); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener(type, fn) { (documentListeners[type] = documentListeners[type] || []).push(fn); },
+  removeEventListener() {},
+  documentElement: makeElement('html'),
+  body: makeElement('body'),
+  fonts: { ready: Promise.resolve() },
+};
+
+const reloadCalls = [];
+const windowListeners = {};
+const windowMock = {
+  innerWidth: 1024,
+  location: {
+    protocol: 'http:', host: 'localhost:8765', search: '',
+    reload() { reloadCalls.push(simNow); },
+  },
+  addEventListener(type, fn) { (windowListeners[type] = windowListeners[type] || []).push(fn); },
+  removeEventListener() {},
+  matchMedia: undefined,
+  ResizeObserver: undefined,
+  MSStream: undefined,
+  navigator: null,
+};
+
+const swRegisterCalls = [];
+const swUpdateCalls = [];
+const skipWaitingMsgs = [];
+const swContainerListeners = {};
+let mockUpdateMode = 'resolve';
+const mockReg = {
+  installing: null,
+  waiting: null,
+  _listeners: {},
+  addEventListener(type, fn) { (this._listeners[type] = this._listeners[type] || []).push(fn); },
+  emit(type) { for (const fn of this._listeners[type] || []) fn(); },
+  update() {
+    swUpdateCalls.push(simNow);
+    if (mockUpdateMode === 'reject') {
+      return Promise.reject(new Error('sw update failed'));
+    }
+    return Promise.resolve(true);
+  },
+};
+const swContainerMock = {
+  controller: null,
+  addEventListener(type, fn) { (swContainerListeners[type] = swContainerListeners[type] || []).push(fn); },
+  register(p) { swRegisterCalls.push(p); return Promise.resolve(mockReg); },
+};
+
+const navigatorMock = {
+  maxTouchPoints: 0,
+  onLine: true,
+  userAgent: 'node-vm-test',
+  language: 'en',
+  standalone: false,
+  serviceWorker: swContainerMock,
+};
+windowMock.navigator = navigatorMock;
+
+class MockWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.onopen = null; this.onmessage = null; this.onclose = null; this.onerror = null;
+    MockWebSocket.last = this;
+  }
+  send() {}
+  close() { this.readyState = 3; }
+}
+MockWebSocket.OPEN = 1;
+MockWebSocket.CLOSED = 3;
+MockWebSocket.CONNECTING = 0;
+MockWebSocket.CLOSING = 2;
+
+const sandbox = {
+  console: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+  Date: FakeDate,
+  window: windowMock,
+  document: documentMock,
+  navigator: navigatorMock,
+  localStorage: makeStorage(),
+  sessionStorage: makeStorage(),
+  fetch: async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => '' }),
+  WebSocket: MockWebSocket,
+  setInterval: fakeSetInterval,
+  setTimeout: fakeSetTimeout,
+  clearInterval: fakeClearTimer,
+  clearTimeout: fakeClearTimer,
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame() {},
+  getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  performance: { now: () => simNow },
+  atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+  btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+  URL,
+  URLSearchParams,
+};
+sandbox.globalThis = sandbox;
+sandbox.window.window = sandbox.window;
+vm.createContext(sandbox);
+
+function run(code) {
+  return vm.runInContext(code, sandbox);
+}
+
+(async () => {
+  for (const name of ['display-state.js', 'display-i18n.js', 'display-renderer.js', 'wake-lock.js', 'display-features.js', 'display-settings.js', 'display-ws.js']) {
+    const src = fs.readFileSync(path.join(staticDir, name), 'utf-8');
+    vm.runInContext(src, sandbox, { filename: name });
+  }
+  check('scripts load without throwing', true);
+  check('screenWakeManager initialized', run('typeof screenWakeManager === "object" && screenWakeManager !== null && screenWakeManager instanceof ScreenWakeLockManager'));
+  check('pwaUpdateManager defined', run('typeof pwaUpdateManager') === 'object');
+  check('controllerchange wiring attached', (swContainerListeners.controllerchange || []).length >= 1);
+  check('visibilitychange wiring attached', (documentListeners.visibilitychange || []).length >= 1);
+  check('load wiring attached', (windowListeners.load || []).length >= 1);
+  check('TIMING constants present',
+    run('[TIMING.IDLE_RELOAD_QUIET_MS, TIMING.IDLE_RELOAD_HIDDEN_QUIET_MS, TIMING.IDLE_RELOAD_USER_QUIET_MS, TIMING.IDLE_RELOAD_COOLDOWN_MS, TIMING.SW_UPDATE_CHECK_MS, TIMING.IDLE_RELOAD_POLL_MS].join(",")')
+    === '20000,5000,10000,60000,300000,5000');
+
+  // Dispatch window.load so navigator.serviceWorker.register('/sw.js') executes.
+  for (const fn of windowListeners.load || []) fn();
+  await flushMicrotasks();
+  check('window.load registers /sw.js', swRegisterCalls.length === 1 && swRegisterCalls[0] === '/sw.js', JSON.stringify(swRegisterCalls));
+  check('swRegistration populated after window.load', run('Boolean(pwaUpdateManager.swRegistration)') === true);
+
+  // 1. First-time SW install must never reload.
+  check('initial state up_to_date', run('pwaUpdateManager.state') === 'up_to_date');
+  check('hadInitialController false on first install', run('pwaUpdateManager.hadInitialController') === false);
+  for (const fn of swContainerListeners.controllerchange || []) fn();
+  check('first-install controllerchange keeps up_to_date', run('pwaUpdateManager.state') === 'up_to_date');
+  check('first-install controllerchange promotes hadInitialController', run('pwaUpdateManager.hadInitialController') === true);
+  check('first-install controllerchange never reloads', reloadCalls.length === 0);
+
+  // ws.onmessage activity tracking
+  run('lastCaptionActivityAt = 0');
+  await run(`ws.onmessage({ data: JSON.stringify({ type: 'caption', text: 'hello world test', is_final: false, seq: 5001, utterance_id: 5001 }) })`);
+  check('caption message updates lastCaptionActivityAt', run('lastCaptionActivityAt') > 0);
+  run('lastCaptionActivityAt = 0');
+  await run(`ws.onmessage({ data: JSON.stringify({ type: 'scripture_verse', citation: 'John 3:16', text: 'For God so loved' }) })`);
+  check('scripture message updates lastCaptionActivityAt', run('lastCaptionActivityAt') > 0);
+
+  // R2.7b: reg.update() rejection resets state to 'up_to_date' and clears pollTimer.
+  run(`pwaUpdateManager.handleServerStatus({ instance_id: 'aaa111', display_asset_version: 'aaaa1111bbbb' })`);
+  check('captures initial asset version', run('pwaUpdateManager.initialAssetVersion') === 'aaaa1111bbbb');
+  mockUpdateMode = 'reject';
+  run(`pwaUpdateManager.handleServerStatus({ instance_id: 'aaa111', display_asset_version: 'bbbb9999cccc' })`);
+  await flushMicrotasks();
+  check('reg.update rejection resets state to up_to_date', run('pwaUpdateManager.state') === 'up_to_date', run('pwaUpdateManager.state'));
+  check('reg.update rejection clears pollTimer', run('pwaUpdateManager.pollTimer === null'));
+  mockUpdateMode = 'resolve';
+
+  // R2.7b: Shift+Reload (hadInitialController = false) does not wedge in 'syncing_sw'.
+  run(`
+    pwaUpdateManager.hadInitialController = false;
+    pwaUpdateManager.state = 'up_to_date';
+    pwaUpdateManager.initialAssetVersion = 'bbbb9999cccc';
+  `);
+  const fakeInstalling = {
+    state: 'installing',
+    _listeners: {},
+    addEventListener(type, fn) { (this._listeners[type] = this._listeners[type] || []).push(fn); },
+    emit(type) { for (const fn of this._listeners[type] || []) fn(); },
+  };
+  mockReg.installing = fakeInstalling;
+  mockReg.waiting = null;
+  mockReg.emit('updatefound');
+  run(`pwaUpdateManager.handleServerStatus({ instance_id: 'aaa111', display_asset_version: 'shift1111reload' })`);
+  check('enters syncing_sw while SW is installing', run('pwaUpdateManager.state') === 'syncing_sw');
+  fakeInstalling.state = 'installed';
+  mockReg.installing = null;
+  mockReg.waiting = { postMessage(m) { skipWaitingMsgs.push(m); } };
+  fakeInstalling.emit('statechange');
+  check('Shift+Reload posts SKIP_WAITING even without initial controller', skipWaitingMsgs.some((m) => m && m.type === 'SKIP_WAITING'));
+  fakeInstalling.state = 'activated';
+  mockReg.waiting = null;
+  fakeInstalling.emit('statechange');
+  await flushMicrotasks();
+  check('Shift+Reload transitions out of syncing_sw to ready_for_idle', run('pwaUpdateManager.state') === 'ready_for_idle', run('pwaUpdateManager.state'));
+  check('Shift+Reload does not stay wedged in syncing_sw', run('pwaUpdateManager.state') !== 'syncing_sw');
+
+  // R2.7b: instance_id restart with unchanged asset version does not repeatedly poll /sw.js.
+  run(`
+    pwaUpdateManager.hadInitialController = true;
+    pwaUpdateManager.state = 'up_to_date';
+    if (pwaUpdateManager.pollTimer !== null) { clearInterval(pwaUpdateManager.pollTimer); pwaUpdateManager.pollTimer = null; }
+    pwaUpdateManager.cancelReloadJitter();
+    pwaUpdateManager.initialInstanceId = 'aaa111';
+    pwaUpdateManager.initialAssetVersion = 'shift1111reload';
+  `);
+  const beforeRestartUpdates = swUpdateCalls.length;
+  run(`pwaUpdateManager.handleServerStatus({ instance_id: 'bbb222', display_asset_version: 'shift1111reload' })`);
+  await flushMicrotasks();
+  check('instance_id restart checks SW update once', swUpdateCalls.length === beforeRestartUpdates + 1, `${swUpdateCalls.length} vs ${beforeRestartUpdates}`);
+  check('instance_id updated after restart', run('pwaUpdateManager.initialInstanceId') === 'bbb222');
+  run(`pwaUpdateManager.handleServerStatus({ instance_id: 'bbb222', display_asset_version: 'shift1111reload' })`);
+  run(`pwaUpdateManager.handleServerStatus({ instance_id: 'bbb222', display_asset_version: 'shift1111reload' })`);
+  await flushMicrotasks();
+  check('repeated status with new instance_id does not re-poll /sw.js', swUpdateCalls.length === beforeRestartUpdates + 1, `${swUpdateCalls.length} vs ${beforeRestartUpdates}`);
+
+  // 2. Promoted controller + new asset version -> ready_for_idle, blocker matrix, timer-driven reload when quiet.
+  run(`pwaUpdateManager.handleServerStatus({ instance_id: 'bbb222', display_asset_version: 'cccc2222dddd' })`);
+  await flushMicrotasks();
+  for (const fn of swContainerListeners.controllerchange || []) fn();
+  check('updated version enters ready_for_idle', run('pwaUpdateManager.state') === 'ready_for_idle');
+
+  // Quiet baseline
+  run(`
+    navigator.onLine = true;
+    ws.readyState = 1;
+    wordStreamQueue = [];
+    interimText = ''; pendingInterimText = null;
+    smoothInterimNode = null; smoothInterimRenderedWords = []; smoothInterimTargetWords = [];
+    lastCaptionActivityAt = Date.now() - 30000;
+    lastFinalAppendedAt = Date.now() - 30000;
+    lastAudioActivityAt = 0;
+    isAudioListening = false;
+    isAudioMuted = false;
+    lastUserActivityAt = Date.now() - 30000;
+    autoScroll = true; missedSentencesWhileScrolledUp = 0;
+    document.hidden = false;
+    sessionStorage.clear();
+    settingsModal.style.display = ''; tutorialModal.style.display = '';
+    pwaModal.style.display = ''; scriptureReaderModal.style.display = ''; shareModal.style.display = '';
+    scripturePrompterCard.style.display = '';
+    if (scripturePrompterCard.classList.contains('visible')) { throw new Error('unexpected visible'); }
+  `);
+  check('quiet baseline has no blockers', JSON.stringify(run('pwaUpdateManager.getIdleReloadBlockers()')) === '[]',
+    JSON.stringify(run('pwaUpdateManager.getIdleReloadBlockers()')));
+
+  const blockerCases = [
+    ['offline', 'navigator.onLine = false', 'navigator.onLine = true'],
+    ['ws_not_open', 'ws.readyState = 3', 'ws.readyState = 1'],
+    ['streaming', `wordStreamQueue.push('late word')`, 'wordStreamQueue = []'],
+    ['interim_active', `interimText = 'partial speech'`, `interimText = ''`],
+    ['speech_recent', 'lastCaptionActivityAt = Date.now()', 'lastCaptionActivityAt = Date.now() - 30000'],
+    ['audio_recent', 'lastAudioActivityAt = Date.now()', 'lastAudioActivityAt = 0'],
+    ['audio_listening', 'isAudioListening = true; isAudioMuted = false', 'isAudioListening = false'],
+    ['modal_open', `settingsModal.style.display = 'flex'`, `settingsModal.style.display = ''`],
+    ['scripture_visible', `scripturePrompterCard.classList.add('visible')`, `scripturePrompterCard.classList.remove('visible')`],
+    ['scrolled_up', 'autoScroll = false', 'autoScroll = true'],
+    ['user_active', 'lastUserActivityAt = Date.now()', 'lastUserActivityAt = Date.now() - 30000'],
+  ];
+  for (const [name, setup, teardown] of blockerCases) {
+    run(setup);
+    const blocked = run('pwaUpdateManager.getIdleReloadBlockers()');
+    check(`blocks on ${name}`, blocked.includes(name), JSON.stringify(blocked));
+    check(`no reload while ${name}`, run('pwaUpdateManager.maybeReloadIfIdle()') === false);
+    check(`still ready_for_idle while ${name}`, run('pwaUpdateManager.state') === 'ready_for_idle');
+    run(teardown);
+  }
+
+  // R2.7b: muted audio listening does not block reload.
+  run('isAudioListening = true; isAudioMuted = true');
+  check('muted audio listening does not block reload', !run('pwaUpdateManager.getIdleReloadBlockers()').includes('audio_listening'));
+  run('isAudioListening = false; isAudioMuted = false');
+
+  // Quiet reload schedules 0-15s jitter timer, then executes on timer advance.
+  run('pwaUpdateManager.maybeReloadIfIdle()');
+  check('quiet maybeReloadIfIdle schedules jitter timer', run('pwaUpdateManager.reloadJitterTimer !== null'));
+  check('reload deferred until jitter timer fires', reloadCalls.length === 0);
+  advanceTimers(15000);
+  check('state reloading after jitter timer', run('pwaUpdateManager.state') === 'reloading', run('pwaUpdateManager.state'));
+  check('location.reload called once', reloadCalls.length === 1, String(reloadCalls.length));
+
+  // 3. Cooldown blocks immediate second reload even across poll intervals.
+  run(`pwaUpdateManager.state = 'ready_for_idle'`);
+  const cooled = run('pwaUpdateManager.getIdleReloadBlockers()');
+  check('cooldown blocker present', cooled.includes('reload_cooldown'), JSON.stringify(cooled));
+  check('second reload blocked by cooldown', run('pwaUpdateManager.maybeReloadIfIdle()') === false);
+  advanceTimers(5000);
+  check('no second reload call during cooldown', reloadCalls.length === 1);
+
+  // 4. Hidden tab uses 5s quiet window and IDLE_RELOAD_POLL_MS interval triggers reload when blocker clears.
+  run(`
+    sessionStorage.clear();
+    document.hidden = true;
+    lastCaptionActivityAt = Date.now() - 6000;
+    lastFinalAppendedAt = Date.now() - 6000;
+    lastAudioActivityAt = 0;
+    wordStreamQueue = ['pending word'];
+    pwaUpdateManager.markUpdateReady();
+  `);
+  const hiddenBlockers = run('pwaUpdateManager.getIdleReloadBlockers()');
+  check('hidden tab quiet after 6s (5s window)', !hiddenBlockers.includes('speech_recent'), JSON.stringify(hiddenBlockers));
+  run('document.hidden = false');
+  const visibleBlockers = run('pwaUpdateManager.getIdleReloadBlockers()');
+  check('visible tab still blocked after 6s (20s window)', visibleBlockers.includes('speech_recent'), JSON.stringify(visibleBlockers));
+  run('document.hidden = true; wordStreamQueue = [];');
+  advanceTimers(5000);
+  check('IDLE_RELOAD_POLL_MS schedules reload jitter once unblocked', run('pwaUpdateManager.reloadJitterTimer !== null || pwaUpdateManager.state === "reloading"'));
+  advanceTimers(15000);
+  check('hidden tab reloads via poll + jitter timers', reloadCalls.length === 2, String(reloadCalls.length));
+  check('state reloading after hidden tab reload', run('pwaUpdateManager.state') === 'reloading');
+
+  if (failures.length > 0) {
+    console.log('FAILURES: ' + failures.length);
+    process.exit(1);
+  }
+  console.log('ALL-PWA-CHECKS-PASSED');
+})().catch((e) => { console.log('DRIVER-ERROR: ' + (e && e.stack || e)); process.exit(2); });
+'''
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as handle:
+            handle.write(driver)
+            driver_path = handle.name
+        try:
+            proc = subprocess.run(
+                [node, driver_path, str(static_dir)],
+                capture_output=True, text=True, timeout=60,
+            )
+        finally:
+            try:
+                Path(driver_path).unlink()
+            except OSError:
+                pass
+        self.assertEqual(
+            proc.returncode, 0,
+            f"node pwa driver failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("ALL-PWA-CHECKS-PASSED", proc.stdout)
+
+
+class TestDisplayAssetVersion(unittest.TestCase):
+    """display_asset_version fingerprint is deterministic, cached, and content-sensitive."""
+
+    def _make_server(self):
+        from obs_captioner.web.server import WebOverlayServer
+        return WebOverlayServer(AppConfig())
+
+    def test_version_is_short_hex_and_stable(self):
+        server = self._make_server()
+        version = server._get_display_asset_version()
+        self.assertRegex(version, r"^[0-9a-f]{12}$")
+        self.assertEqual(server._get_display_asset_version(), version)
+        self.assertEqual(self._make_server()._get_display_asset_version(), version)
+
+    def test_version_changes_when_display_css_bytes_differ(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        server = self._make_server()
+        before = server._get_display_asset_version()
+        real_read_bytes = Path.read_bytes
+        real_stat = Path.stat
+        probe_suffix = b"\n/* probe */\n"
+
+        def fake_read_bytes(path_self):
+            data = real_read_bytes(path_self)
+            if path_self.name == "display.css":
+                return data + probe_suffix
+            return data
+
+        def fake_stat(path_self, *args, **kwargs):
+            st = real_stat(path_self, *args, **kwargs)
+            if path_self.name == "display.css":
+                return SimpleNamespace(
+                    st_mtime_ns=st.st_mtime_ns + 1_000_000,
+                    st_size=st.st_size + len(probe_suffix),
+                )
+            return st
+
+        with mock.patch.object(Path, "stat", fake_stat), mock.patch.object(Path, "read_bytes", fake_read_bytes):
+            after = server._get_display_asset_version()
+        self.assertNotEqual(before, after)
+        self.assertEqual(server._get_display_asset_version(), before)
+
 
 class TestContentFilterCRUD(unittest.TestCase):
 
@@ -736,10 +1258,11 @@ class TestTranslator(unittest.TestCase):
         self.assertEqual(payload["dual_scale"], 0.9)
         self.assertEqual(payload["dual_format"], "clean")
 
-        # Check history entry formatted with clean stack separator (" / ")
+        # Check history entry stores source text and translated_text separately (R2.6)
         hist = sink.history.get_history()
         self.assertEqual(len(hist), 1)
-        self.assertEqual(hist[0]["text"], "Live broadcast. / Transmisión en vivo")
+        self.assertEqual(hist[0]["text"], "Live broadcast.")
+        self.assertEqual(hist[0]["translated_text"], "Transmisión en vivo")
 
 
 class TestTwitchBot(unittest.TestCase):
@@ -1812,6 +2335,19 @@ class TestServerEndpoints(AioHTTPTestCase):
         self.assertIn('engine', data)
         self.assertIn('uptime_seconds', data)
 
+    async def test_api_status_reports_stable_display_asset_version(self):
+        resp = await self.client.request('GET', '/api/status')
+        self.assertEqual(resp.status, 200)
+        data = await resp.json()
+        version = data.get('display_asset_version')
+        self.assertIsInstance(version, str)
+        self.assertTrue(version)
+        self.assertRegex(version, r'^[0-9a-f]{12}$')
+        resp2 = await self.client.request('GET', '/api/status')
+        self.assertEqual(resp2.status, 200)
+        data2 = await resp2.json()
+        self.assertEqual(data2.get('display_asset_version'), version)
+
     async def test_status_propagates_token_usage(self):
         self.cfg.general.engine = "gemini_live"
         engine = GeminiLiveEngine(self.cfg)
@@ -2127,8 +2663,12 @@ class TestServerEndpoints(AioHTTPTestCase):
         class MockWs:
             def __init__(self, target_list):
                 self.target_list = target_list
+            async def send_str(self, s):
+                self.target_list.append(json.loads(s))
             async def send_json(self, m):
                 self.target_list.append(m)
+            async def close(self):
+                pass
 
         caption_ws = MockWs(caption_msgs)
         bible_ws = MockWs(bible_msgs)
@@ -2139,14 +2679,22 @@ class TestServerEndpoints(AioHTTPTestCase):
         self.overlay_server.caption_sockets[bible_ws] = "en"
         self.overlay_server.socket_roles[bible_ws] = "bible"
 
+        async def _drain_queues():
+            for ws in (caption_ws, bible_ws):
+                q = self.overlay_server.caption_queues.get(ws)
+                if q is not None:
+                    await q.join()
+
         try:
             # When show_on_stream_overlay is False (default):
             self.overlay_server.config.bible.show_on_stream_overlay = False
             await self.overlay_server.broadcast_scripture(mock_verse, duration_seconds=10.0)
+            await _drain_queues()
 
             # Caption socket should have received NOTHING
+            self.assertIsNone(self.overlay_server.caption_queues.get(caption_ws))
             self.assertEqual(len(caption_msgs), 0, "Caption overlay socket must NOT receive scripture when show_on_stream_overlay is False")
-            # Dedicated Bible overlay socket must have received the scripture
+            # Dedicated Bible overlay socket must have received the scripture via _enqueue_caption / _caption_sender_loop
             self.assertEqual(len(bible_msgs), 1, "Dedicated scripture overlay socket must receive scripture")
             self.assertEqual(bible_msgs[0]['type'], 'scripture_verse')
             self.assertEqual(bible_msgs[0]['citation'], 'John 1:1')
@@ -2154,12 +2702,13 @@ class TestServerEndpoints(AioHTTPTestCase):
             # When show_on_stream_overlay is toggled to True:
             self.overlay_server.config.bible.show_on_stream_overlay = True
             await self.overlay_server.broadcast_scripture(mock_verse, duration_seconds=10.0)
+            await _drain_queues()
             self.assertEqual(len(caption_msgs), 1, "Caption overlay socket receives scripture only when show_on_stream_overlay is True")
+            self.assertEqual(caption_msgs[0]['type'], 'scripture_verse')
         finally:
-            self.overlay_server.caption_sockets.pop(caption_ws, None)
-            self.overlay_server.socket_roles.pop(caption_ws, None)
-            self.overlay_server.caption_sockets.pop(bible_ws, None)
-            self.overlay_server.socket_roles.pop(bible_ws, None)
+            self.overlay_server._close_caption_client(caption_ws)
+            self.overlay_server._close_caption_client(bible_ws)
+            await asyncio.sleep(0)
             self.overlay_server.config.bible.show_on_stream_overlay = False
 
     async def test_accessibility_config_fields(self):
@@ -8725,7 +9274,9 @@ class TestV120AuditRemediationAndFeatures(AioHTTPTestCase):
         self.assertIn("api", full)
         self.assertIn("gemini_live", full)
         self.assertEqual(full["api"]["api_key"], "•••")
-        self.assertIn("api_key_preview", full["api"])
+        self.assertEqual(full["api"]["operator_pin"], "•••")
+        self.assertNotIn("api_key_preview", full["api"])
+        self.assertNotIn("operator_pin_preview", full["api"])
 
         resp3 = await self.client.request(
             "GET", "/api/config", headers={"X-API-Key": "secret-admin-key"}

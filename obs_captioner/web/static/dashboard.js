@@ -1131,12 +1131,24 @@ window.fetch = async (url, opts = {}) => {
         let res = await nativeFetch(url, opts);
         if (res.status === 401 && !authPromptShown) {
             authPromptShown = true;
-            const entered = prompt("This VoxStream server requires an API key (config.json → api.api_key):");
-            if (entered && entered.trim()) {
-                localStorage.setItem(API_KEY_STORAGE, entered.trim());
-                opts.headers = Object.assign({}, opts.headers, { "Authorization": `Bearer ${entered.trim()}` });
-                res = await nativeFetch(url, opts);
-                if (res.ok) authPromptShown = false;
+            try {
+                const entered = prompt("This VoxStream server requires an API key (config.json → api.api_key):");
+                const candidate = entered ? entered.trim() : "";
+                if (candidate) {
+                    opts.headers = Object.assign({}, opts.headers, { "Authorization": `Bearer ${candidate}` });
+                    res = await nativeFetch(url, opts);
+                    if (res.ok) {
+                        localStorage.setItem(API_KEY_STORAGE, candidate);
+                        if (typeof connectControlWs === "function") {
+                            connectControlWs();
+                        }
+                        if (url !== "/api/config?admin=1" && typeof loadConfig === "function") {
+                            loadConfig();
+                        }
+                    }
+                }
+            } finally {
+                authPromptShown = false;
             }
         }
         return res;
@@ -1152,6 +1164,7 @@ function apiKeyQuerySuffix() {
 
 let currentConfig = null;
 let controlWs = null;
+let controlReconnectTimer = null;
 let captionWs = null;
 let isRunning = true;
 let activeThemeId = "modern_clean";
@@ -1604,7 +1617,7 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
 // Load Config from Server
 async function loadConfig() {
     try {
-        const res = await fetch("/api/config");
+        const res = await fetch("/api/config?admin=1");
         if (res.ok) {
             currentConfig = await res.json();
             populateFormFields(currentConfig);
@@ -5354,6 +5367,18 @@ function ensureVuMeterDecayWatchdog() {
 
 function connectControlWs() {
     ensureVuMeterDecayWatchdog();
+    if (controlReconnectTimer !== null) {
+        clearTimeout(controlReconnectTimer);
+        controlReconnectTimer = null;
+    }
+    if (controlWs) {
+        controlWs.onopen = null;
+        controlWs.onmessage = null;
+        controlWs.onerror = null;
+        controlWs.onclose = null;
+        try { controlWs.close(); } catch (e) {}
+        controlWs = null;
+    }
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/api/control/ws${apiKeyQuerySuffix()}`;
     controlWs = new WebSocket(wsUrl);
@@ -5523,7 +5548,7 @@ function connectControlWs() {
             previewMic.textContent = isRunning ? "🎙️ Mic: Reconnecting..." : "🎙️ Mic: Disconnected";
             previewMic.style.color = "#F59E0B";
         }
-        setTimeout(connectControlWs, Math.min(10000, (++controlReconnectAttempts) * 3000));
+        controlReconnectTimer = setTimeout(connectControlWs, Math.min(10000, (++controlReconnectAttempts) * 3000));
     };
 }
 

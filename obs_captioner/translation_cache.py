@@ -36,13 +36,16 @@ class TranslationDiskCache:
         self.prune_interval = prune_interval if prune_interval is not None else (100 if max_entries >= 100 else 1)
         self._lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._closed: bool = False
         self._pending_hits: Dict[str, int] = {}
         self._pending_hits_count: int = 0
         self._insert_count: int = 0
         self._init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
+    def _get_connection(self) -> Optional[sqlite3.Connection]:
         """Get or initialize thread-safe SQLite connection with WAL enabled."""
+        if self._closed:
+            return None
         if self._conn is None:
             self._conn = sqlite3.connect(
                 str(self.db_path),
@@ -91,11 +94,13 @@ class TranslationDiskCache:
 
     def _flush_hits_locked(self, conn: Optional[sqlite3.Connection] = None) -> None:
         """Flush pending hit counts to disk while holding self._lock."""
-        if not self._pending_hits:
+        if self._closed or not self._pending_hits:
             return
         try:
             if conn is None:
                 conn = self._get_connection()
+                if conn is None:
+                    return
             items = [(hits, key) for key, hits in self._pending_hits.items()]
             self._pending_hits.clear()
             self._pending_hits_count = 0
@@ -110,16 +115,22 @@ class TranslationDiskCache:
     def flush(self) -> None:
         """Flush pending hit increments to disk."""
         with self._lock:
+            if self._closed:
+                return
             self._flush_hits_locked()
 
     def get(self, cache_key: str) -> Optional[str]:
         """Retrieve a cached translation by key. Accumulates hit increments in memory."""
-        if not cache_key:
+        if not cache_key or self._closed:
             return None
 
         try:
             with self._lock:
+                if self._closed:
+                    return None
                 conn = self._get_connection()
+                if conn is None:
+                    return None
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT translated_text FROM translations WHERE cache_key = ?",
@@ -148,13 +159,17 @@ class TranslationDiskCache:
         target_lang: str = "es",
     ) -> None:
         """Store or update a translation pair in SQLite."""
-        if not cache_key or not translated_text:
+        if not cache_key or not translated_text or self._closed:
             return
 
         try:
             now = time.time()
             with self._lock:
+                if self._closed:
+                    return
                 conn = self._get_connection()
+                if conn is None:
+                    return
                 with conn:
                     conn.execute(
                         """
@@ -203,7 +218,11 @@ class TranslationDiskCache:
         """Return diagnostic metrics about the disk cache."""
         try:
             with self._lock:
+                if self._closed:
+                    return {"total_entries": 0, "total_hits": 0, "db_size_kb": 0, "db_path": str(self.db_path)}
                 conn = self._get_connection()
+                if conn is None:
+                    return {"total_entries": 0, "total_hits": 0, "db_size_kb": 0, "db_path": str(self.db_path)}
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*), COALESCE(SUM(hit_count), 0) FROM translations")
                 count, hits = cursor.fetchone()
@@ -221,10 +240,14 @@ class TranslationDiskCache:
         """Clear all entries from the disk cache."""
         try:
             with self._lock:
+                if self._closed:
+                    return
                 self._pending_hits.clear()
                 self._pending_hits_count = 0
                 self._insert_count = 0
                 conn = self._get_connection()
+                if conn is None:
+                    return
                 with conn:
                     conn.execute("DELETE FROM translations")
             logger.info("Translation disk cache cleared.")
@@ -234,6 +257,8 @@ class TranslationDiskCache:
     def close(self) -> None:
         """Safely close the SQLite database connection."""
         with self._lock:
+            if self._closed:
+                return
             if self._conn:
                 try:
                     self._flush_hits_locked(self._conn)
@@ -244,3 +269,4 @@ class TranslationDiskCache:
                 except Exception:
                     pass
                 self._conn = None
+            self._closed = True

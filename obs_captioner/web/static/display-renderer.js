@@ -878,6 +878,11 @@ function clearAllCaptions() {
     finalSentences = [];
     interimText = "";
     lastFinalAppendedAt = 0;
+    hasFullHistoryLoaded = false;
+    awaitingLangSnapshot = false;
+    forceSyncToken++;
+    forceSyncInFlight = false;
+    pendingReconnectSnapshot = null;
     paragraphStartIndices = new Set();
     paragraphStartFlags = [];
     missedSentencesWhileScrolledUp = 0;
@@ -937,36 +942,108 @@ function renderCaptions() {
     updateSentenceAges();
 }
 
+function mergeSnapshotTailEntries(entries, cap) {
+    if (!Array.isArray(entries) || entries.length === 0) return false;
+    const tailWindow = finalSentences.slice(-Math.max(30, entries.length));
+    const existingTailSet = new Set(tailWindow.map(s => (s || '').trim()));
+    let added = 0;
+    for (const item of entries) {
+        if (!item || !item.text || existingTailSet.has(item.text)) continue;
+        finalSentences.push(item.text);
+        paragraphStartFlags.push(Boolean(item.isParagraphStart));
+        added++;
+    }
+    if (added === 0) return false;
+    while (finalSentences.length > cap) finalSentences.shift();
+    while (paragraphStartFlags.length > cap) paragraphStartFlags.shift();
+    syncParagraphStartIndices();
+    renderCaptions();
+    scrollToBottom(false);
+    return true;
+}
+
 // Fetch session transcript history from server so Scrollable History is immediately populated
 async function loadServerHistory(forceSync = false) {
     if (currentMode === 'live' && !forceSync) return;
+    const requestedLang = currentLang;
+    const wasForceSync = Boolean(forceSync);
+    let myToken = 0;
+    if (wasForceSync) {
+        forceSyncInFlight = true;
+        myToken = ++forceSyncToken;
+        pendingReconnectSnapshot = null;
+    }
     try {
-        const langParam = (currentLang && currentLang !== 'en') ? `&lang=${encodeURIComponent(currentLang)}` : '';
-        // Pull recent history or catch up since last seen on reconnect (/api/history?since=)
-        const sinceParam = forceSync ? `&since=${lastFinalUtteranceId || lastSeenSeq || 0}` : '';
-        let res = await fetch(`/api/history?since=${lastFinalUtteranceId || 0}${langParam}`);
+        const langParam = (requestedLang && requestedLang !== 'en')
+            ? `&lang=${encodeURIComponent(requestedLang)}`
+            : '';
+        const sinceId = (wasForceSync && lastHistoryId > 0) ? lastHistoryId : 0;
+        const sinceParam = sinceId > 0 ? `&since_id=${encodeURIComponent(sinceId)}` : '';
+        let res = await fetch(`/api/history?limit=300${sinceParam}${langParam}`);
         if (!res.ok) {
-            res = await fetch(`/api/transcript/history?limit=100${langParam}`);
+            res = await fetch(`/api/transcript/history?limit=300${sinceParam}${langParam}`);
         }
+        if (currentLang !== requestedLang) return;
+        if (wasForceSync && myToken !== forceSyncToken) return;
         if (res.ok) {
             const data = await res.json();
-            if (data.history && data.history.length > 0) {
+            if (currentLang !== requestedLang) return;
+            if (wasForceSync && myToken !== forceSyncToken) return;
+            let populatedFromEntries = false;
+            if (Array.isArray(data.history) && data.history.length > 0) {
                 const chronological = [...data.history].reverse();
-                const lines = chronological.map(e => (e.text || '').trim()).filter(Boolean);
-                if (lines.length > 0) {
-                    if (currentMode === 'live') {
-                        finalSentences = lines.slice(-2);
-                    } else {
-                        finalSentences = lines;
+                const entries = [];
+                for (const e of chronological) {
+                    if (!e) continue;
+                    const txt = (e.text || '').trim();
+                    if (!txt) continue;
+                    const histId = (typeof e.history_id === 'number' && e.history_id > 0)
+                        ? e.history_id
+                        : (typeof e.id === 'number' && e.id > 0 ? e.id : 0);
+                    if (histId > lastHistoryId) {
+                        lastHistoryId = histId;
                     }
-                    paragraphStartFlags = new Array(finalSentences.length).fill(false);
-                    paragraphStartIndices = new Set();
-                    renderCaptions();
-                    scrollToBottom(false);
+                    entries.push({
+                        text: txt,
+                        isParagraphStart: Boolean(e.is_paragraph_start),
+                    });
                 }
+                if (entries.length > 0) {
+                    populatedFromEntries = true;
+                    const cap = (currentMode === 'live') ? 2 : maxHistorySentences;
+                    if (wasForceSync && finalSentences.length > 0) {
+                        if (!mergeSnapshotTailEntries(entries, cap)) return;
+                    } else {
+                        const sliced = entries.slice(-cap);
+                        finalSentences = sliced.map(item => item.text);
+                        paragraphStartFlags = sliced.map(item => item.isParagraphStart);
+                        if (currentMode !== 'live') {
+                            hasFullHistoryLoaded = true;
+                            historyLoadedLang = requestedLang;
+                            awaitingLangSnapshot = false;
+                        }
+                        syncParagraphStartIndices();
+                        renderCaptions();
+                        scrollToBottom(false);
+                    }
+                }
+            }
+            if (!populatedFromEntries && !wasForceSync && currentMode !== 'live') {
+                historyLoadedLang = requestedLang;
+                awaitingLangSnapshot = false;
             }
         }
     } catch (e) {
         console.error("Failed to load server transcript history:", e);
+    } finally {
+        if (wasForceSync && myToken === forceSyncToken) {
+            forceSyncInFlight = false;
+            const deferred = pendingReconnectSnapshot;
+            pendingReconnectSnapshot = null;
+            if (Array.isArray(deferred) && deferred.length > 0 && currentLang === requestedLang) {
+                const cap = (currentMode === 'live') ? 2 : maxHistorySentences;
+                mergeSnapshotTailEntries(deferred, cap);
+            }
+        }
     }
 }

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import urllib.parse
 import urllib.request
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Dict, Any, Optional, Tuple, Union
 
@@ -36,6 +37,7 @@ SUPPORTED_LANGUAGES = {
     "uk": "Ukrainian (Українська)",
     "vi": "Vietnamese (Tiếng Việt)",
     "tl": "Tagalog / Filipino",
+    "he": "Hebrew",
 }
 
 LANG_CODE_MAP = {
@@ -62,6 +64,10 @@ class TranslationConfig:
     enable_disk_cache: bool = True  # Persistent SQLite disk cache in ~/.cache/voxstream/
 
 
+class _CoalescedLeaderCancelled(Exception):
+    """Internal signal when an in-flight singleflight leader task is cancelled."""
+
+
 class SubtitleTranslator:
     """Performs low-latency subtitle translation with memory caching and multi-provider fallbacks."""
 
@@ -78,6 +84,11 @@ class SubtitleTranslator:
         self._cache: Dict[str, str] = {}
         self._nllb_translator: Optional[NLLBTranslator] = nllb_translator
         self._disk_cache = disk_cache
+        self._closed: bool = False
+        self._semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+        self._inflight: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, Dict[str, asyncio.Future[Tuple[str, bool]]]
+        ] = weakref.WeakKeyDictionary()
         self.json_cache_path: Path = Path(json_cache_path or "translation_cache.json")
         self._load_disk_cache()
 
@@ -138,7 +149,7 @@ class SubtitleTranslator:
     @property
     def disk_cache(self) -> Any:
         """Lazily obtain or create persistent SQLite disk cache."""
-        if self._disk_cache is False or not getattr(self.config, "enable_disk_cache", True):
+        if self._closed or self._disk_cache is False or not getattr(self.config, "enable_disk_cache", True):
             return None
         if self._disk_cache is None:
             try:
@@ -147,6 +158,23 @@ class SubtitleTranslator:
             except Exception as e:
                 logger.debug(f"Failed to initialize TranslationDiskCache: {e}")
         return self._disk_cache
+
+    def close(self) -> None:
+        """Flush and close owned persistent SQLite disk cache without touching CWD JSON."""
+        self._closed = True
+        dc = self._disk_cache
+        self._disk_cache = None
+        if dc and dc is not False:
+            if hasattr(dc, "flush"):
+                try:
+                    dc.flush()
+                except Exception as e:
+                    logger.debug(f"Error flushing SQLite disk cache on close: {e}")
+            if hasattr(dc, "close"):
+                try:
+                    dc.close()
+                except Exception as e:
+                    logger.debug(f"Error closing SQLite disk cache: {e}")
 
     @property
     def nllb_translator(self) -> Any:
@@ -177,7 +205,7 @@ class SubtitleTranslator:
         if not api_key:
             return None
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         target_name = SUPPORTED_LANGUAGES.get(target.lower(), target)
 
         def _sync_gemini_call() -> Optional[str]:
@@ -234,79 +262,197 @@ class SubtitleTranslator:
             for old_key in list(self._cache.keys())[:300]:
                 self._cache.pop(old_key, None)
 
-    async def translate_to_language(
-        self, text: str, target_lang: str, source_lang: str = "auto", provider_override: Optional[str] = None
-    ) -> str:
-        """Translate text directly into a specified target language."""
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        sem = self._semaphores.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(8)
+            self._semaphores[loop] = sem
+        return sem
+
+    def _get_inflight_map(self) -> Dict[str, asyncio.Future[Tuple[str, bool]]]:
+        loop = asyncio.get_running_loop()
+        inflight = self._inflight.get(loop)
+        if inflight is None:
+            inflight = {}
+            self._inflight[loop] = inflight
+        return inflight
+
+    async def translate_with_status(
+        self,
+        text: str,
+        target_lang: str,
+        source_lang: str = "auto",
+        provider_override: Optional[str] = None,
+        per_request_timeout: Optional[float] = None,
+    ) -> Tuple[str, bool]:
+        """Translate text and return ``(translated_or_original_text, did_translate)``."""
         if not text or not text.strip():
-            return ""
+            return "", False
 
         clean_text = text.strip()
         t_code = target_lang.lower().strip() if target_lang else "en"
         s_code = source_lang.lower().strip() if source_lang else "auto"
 
         if t_code in ("original", "none", "") or (t_code == s_code and s_code != "auto") or (t_code == "en" and s_code in ("en", "auto")):
-            return clean_text
+            return clean_text, False
 
         # Map language code if necessary (e.g. zh -> zh-CN)
         resolved_target = LANG_CODE_MAP.get(t_code, t_code)
-        provider = provider_override or getattr(self.config, "provider", "google_free") or "google_free"
-        cache_key = f"{provider}:{source_lang}:{resolved_target}:{clean_text}"
+        provider = (
+            (provider_override or "").strip().lower()
+            or (getattr(self.config, "provider", "google_free") or "google_free").strip().lower()
+            or "google_free"
+        )
+        cache_key = f"{provider}:{s_code}:{resolved_target}:{clean_text}"
 
         # 1. Check L1 in-memory cache (<0.1ms)
         if cache_key in self._cache:
-            return self._cache[cache_key]
+            return self._cache[cache_key], True
 
-        # 2. Check L2 persistent SQLite disk cache (<1ms on warm reboot)
-        if self.disk_cache:
-            cached_disk = await asyncio.to_thread(self.disk_cache.get, cache_key)
-            if cached_disk:
-                self._cache[cache_key] = cached_disk
-                self._evict_cache_if_needed()
-                return cached_disk
+        # Per-loop singleflight coalescing on cache_key
+        loop = asyncio.get_running_loop()
+        inflight = self._get_inflight_map()
+        while True:
+            if cache_key in self._cache:
+                return self._cache[cache_key], True
+            existing_fut = inflight.get(cache_key)
+            if existing_fut is not None and not existing_fut.done():
+                waiter_fut: asyncio.Future[Tuple[str, bool]] = loop.create_future()
 
-        translated = None
-        if provider in ("nllb", "local"):
+                def _forward_result(done_fut: asyncio.Future[Tuple[str, bool]]) -> None:
+                    if waiter_fut.done():
+                        return
+                    if done_fut.cancelled():
+                        waiter_fut.cancel()
+                        return
+                    exc = done_fut.exception()
+                    if exc is not None:
+                        waiter_fut.set_exception(exc)
+                    else:
+                        waiter_fut.set_result(done_fut.result())
+
+                existing_fut.add_done_callback(_forward_result)
+                try:
+                    return await waiter_fut
+                except _CoalescedLeaderCancelled:
+                    continue
+                finally:
+                    if not existing_fut.done():
+                        existing_fut.remove_done_callback(_forward_result)
+
+            fut: asyncio.Future[Tuple[str, bool]] = loop.create_future()
+            fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            inflight[cache_key] = fut
+
             try:
-                src_code = source_lang if source_lang and source_lang != "auto" else "en"
-                translated = await self.nllb_translator.translate(
-                    clean_text,
-                    target_lang=resolved_target,
-                    source_lang=src_code,
-                )
-                if not translated:
-                    logger.debug("NLLB model not loaded or returned None. Falling back to default provider.")
-            except Exception as e:
-                logger.warning(f"NLLB-200 translation failed: {e}. Falling back to default provider.")
-                translated = None
+                # 2. Check L2 persistent SQLite disk cache (<1ms on warm reboot)
+                dc = self.disk_cache
+                if dc:
+                    cached_disk = await asyncio.to_thread(dc.get, cache_key)
+                    if cached_disk:
+                        self._cache[cache_key] = cached_disk
+                        self._evict_cache_if_needed()
+                        result: Tuple[str, bool] = (cached_disk, True)
+                        if not fut.done():
+                            fut.set_result(result)
+                        return result
 
-        elif provider in ("gemini", "gemini_flash", "gemini_live"):
-            api_key = self.get_gemini_api_key()
-            if api_key:
-                translated = await self._fetch_gemini_translation(clean_text, source_lang, resolved_target, api_key)
-            else:
-                logger.debug("Gemini translation requested but no API key available. Falling back to default provider.")
+                translated: Optional[str] = None
 
-        # Fallback to Google / MyMemory free endpoints if provider was not used or failed
-        if not translated:
-            translated = await self._fetch_translation(clean_text, source_lang, resolved_target)
+                async def _run_providers() -> Optional[str]:
+                    provider_result: Optional[str] = None
+                    if provider in ("nllb", "local"):
+                        try:
+                            src_code = s_code if s_code and s_code != "auto" else "en"
+                            provider_result = await self.nllb_translator.translate(
+                                clean_text,
+                                target_lang=resolved_target,
+                                source_lang=src_code,
+                            )
+                            if not provider_result:
+                                logger.debug("NLLB model not loaded or returned None. Falling back to default provider.")
+                        except Exception as e:
+                            logger.warning(f"NLLB-200 translation failed: {e}. Falling back to default provider.")
+                            provider_result = None
 
-        if translated:
-            self._cache[cache_key] = translated
-            if self.disk_cache:
-                await asyncio.to_thread(
-                    self.disk_cache.set,
-                    cache_key=cache_key,
-                    source_text=clean_text,
-                    translated_text=translated,
-                    provider=provider,
-                    source_lang=source_lang,
-                    target_lang=resolved_target,
-                )
-            self._evict_cache_if_needed()
-            return translated
+                    elif provider in ("gemini", "gemini_flash", "gemini_live"):
+                        api_key = self.get_gemini_api_key()
+                        if api_key:
+                            try:
+                                provider_result = await self._fetch_gemini_translation(
+                                    clean_text, s_code, resolved_target, api_key
+                                )
+                            except Exception as e:
+                                logger.debug(f"Gemini translation failed: {e}")
+                                provider_result = None
+                        else:
+                            logger.debug("Gemini translation requested but no API key available. Falling back to default provider.")
 
-        return clean_text
+                    if not provider_result:
+                        try:
+                            provider_result = await self._fetch_translation(clean_text, s_code, resolved_target)
+                        except Exception as e:
+                            logger.debug(f"Fallback translation failed: {e}")
+                            provider_result = None
+                    return provider_result
+
+                async with self._get_semaphore():
+                    if per_request_timeout is not None and per_request_timeout > 0:
+                        try:
+                            translated = await asyncio.wait_for(_run_providers(), timeout=per_request_timeout)
+                        except asyncio.TimeoutError:
+                            logger.debug(
+                                f"Translation timed out after {per_request_timeout}s for target={resolved_target}"
+                            )
+                            translated = None
+                    else:
+                        translated = await _run_providers()
+
+                if translated:
+                    self._cache[cache_key] = translated
+                    dc = self.disk_cache
+                    if dc:
+                        await asyncio.to_thread(
+                            dc.set,
+                            cache_key=cache_key,
+                            source_text=clean_text,
+                            translated_text=translated,
+                            provider=provider,
+                            source_lang=s_code,
+                            target_lang=resolved_target,
+                        )
+                    self._evict_cache_if_needed()
+                    result = (translated, True)
+                else:
+                    result = (clean_text, False)
+
+                if not fut.done():
+                    fut.set_result(result)
+                return result
+            except asyncio.CancelledError:
+                if not fut.done():
+                    fut.set_exception(_CoalescedLeaderCancelled())
+                raise
+            except BaseException as exc:
+                if not fut.done():
+                    fut.set_exception(exc)
+                raise
+            finally:
+                if inflight.get(cache_key) is fut:
+                    inflight.pop(cache_key, None)
+
+    async def translate_to_language(
+        self, text: str, target_lang: str, source_lang: str = "auto", provider_override: Optional[str] = None
+    ) -> str:
+        """Translate text directly into a specified target language."""
+        result, _ = await self.translate_with_status(
+            text,
+            target_lang=target_lang,
+            source_lang=source_lang,
+            provider_override=provider_override,
+        )
+        return result
 
     async def prewarm_async(self) -> bool:
         """Eagerly warm up the selected translation engine in the background."""
@@ -342,7 +488,7 @@ class SubtitleTranslator:
 
     async def _fetch_translation(self, text: str, source: str, target: str) -> Optional[str]:
         """Fetch translation using resilient multi-endpoint fallback pipeline."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def _sync_fetch() -> Optional[str]:
             encoded_text = urllib.parse.quote(text)

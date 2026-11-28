@@ -7,6 +7,8 @@ Dual-layer detection:
    to identify sustained church organ, piano chords, and worship pads in the absence of speech formants.
 """
 
+from __future__ import annotations
+
 import collections
 import logging
 import math

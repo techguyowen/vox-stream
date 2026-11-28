@@ -607,7 +607,7 @@ body {
         flex-direction: row;
         align-items: center;
         justify-content: space-between;
-        padding: 8px 14px;
+        padding: max(8px, env(safe-area-inset-top, 8px)) max(14px, env(safe-area-inset-right, 14px)) 8px max(14px, env(safe-area-inset-left, 14px));
         gap: 10px;
     }
     .header-main-row {
@@ -1477,6 +1477,29 @@ body.no-text-shadow #customPreviewInterim {
 .welcome-banner a:hover {
     text-decoration: underline;
     color: #7DD3FC;
+}
+
+/* iPadOS / iOS standalone PWA: guarantee top chrome clears black-translucent status bar */
+@supports (-webkit-touch-callout: none) {
+    @media (display-mode: standalone) {
+        :root {
+            --standalone-top: max(26px, env(safe-area-inset-top, 26px));
+        }
+        .top-toggle-btn {
+            top: var(--standalone-top);
+        }
+        .audio-listen-banner {
+            top: var(--standalone-top);
+        }
+        #welcome-banner {
+            padding-top: var(--standalone-top);
+        }
+    }
+    @media (display-mode: standalone) and (min-height: 551px) {
+        .header-bar {
+            padding-top: var(--standalone-top) !important;
+        }
+    }
 }
 
 /* -------------------------------------------------------------

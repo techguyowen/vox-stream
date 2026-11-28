@@ -1,6 +1,7 @@
 """Low-latency audio capture using sounddevice (WASAPI/DirectSound/MME) with live level meter."""
 
 import asyncio
+import concurrent.futures
 import logging
 import math
 import os
@@ -167,7 +168,7 @@ async def find_audio_device_async(config: AudioConfig, wait_settle: bool = True)
 
     while True:
         attempts += 1
-        devices = list_audio_devices()
+        devices = await asyncio.to_thread(list_audio_devices)
         if devices:
             # 1. Match by explicit index
             if config.device_index is not None:
@@ -209,7 +210,8 @@ async def find_audio_device_async(config: AudioConfig, wait_settle: bool = True)
     # 3. Default input device (prioritize modern low-latency WASAPI on Windows)
     if sys.platform == "win32":
         try:
-            for h in sd.query_hostapis():
+            hostapis = await asyncio.to_thread(sd.query_hostapis)
+            for h in hostapis:
                 if "WASAPI" in h.get("name", "").upper():
                     w_def = h.get("default_input_device", -1)
                     if w_def is not None and w_def >= 0:
@@ -220,7 +222,7 @@ async def find_audio_device_async(config: AudioConfig, wait_settle: bool = True)
             pass
 
     try:
-        default_idx = sd.default.device[0]
+        default_idx = await asyncio.to_thread(lambda: sd.default.device[0])
         if default_idx is not None and default_idx >= 0:
             for d in devices:
                 if d["index"] == default_idx:
@@ -243,6 +245,7 @@ class AudioCapture:
         self.device_index, self.device_info = find_audio_device(config)
         self.stream: Optional[sd.InputStream] = None
         self._queue: queue.Queue = queue.Queue(maxsize=100)
+        self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._running = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self.current_rms_db: float = -100.0
@@ -530,6 +533,12 @@ class AudioCapture:
                 pass
             self._note_queue_overflow()
 
+    def _create_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        return concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="voxstream-audio-capture",
+        )
+
     def stop(self):
         """Stop the audio capture stream."""
         self._running = False
@@ -541,6 +550,13 @@ class AudioCapture:
             self._queue.put_nowait(b"")
         except Exception:
             pass
+        executor = self._executor
+        self._executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         if self.stream is not None:
             s = self.stream
             self.stream = None
@@ -551,6 +567,47 @@ class AudioCapture:
                 logger.debug(f"Error closing audio stream: {e}")
         self.current_rms_db = -100.0
         logger.info("Audio capture stream stopped.")
+
+    async def update_device_async(self, new_config: Optional[AudioConfig] = None) -> bool:
+        """Async hot-switch input device without blocking the asyncio event loop."""
+        if new_config is not None:
+            self.config = new_config
+
+        self.is_recovering = False
+        if self._recovery_task and not self._recovery_task.done():
+            self._recovery_task.cancel()
+
+        new_idx, new_info = await find_audio_device_async(self.config)
+
+        if new_idx == self.device_index and self.stream is not None:
+            logger.debug(f"Audio device unchanged (index {self.device_index}).")
+            return True
+
+        dev_title = new_info["name"] if new_info else f"Index {new_idx}"
+        logger.info(f"Hot-switching audio capture device from [{self.device_index}] to [{new_idx}]: '{dev_title}'...")
+
+        def _reopen_sync() -> bool:
+            if self.stream is not None:
+                s = self.stream
+                self.stream = None
+                try:
+                    s.stop()
+                    s.close()
+                except Exception as e:
+                    logger.debug(f"Error closing previous stream during device switch: {e}")
+
+            self.device_index = new_idx
+            self.device_info = new_info
+
+            if self._running:
+                ok = self._open_stream()
+                if not ok:
+                    logger.error(f"Could not open newly selected audio device [{new_idx}].")
+                    return False
+                return True
+            return True
+
+        return await asyncio.to_thread(_reopen_sync)
 
     def update_device(self, new_config: Optional[AudioConfig] = None) -> bool:
         """Hot-switch input device without breaking continuous speech recognition loop."""
@@ -646,7 +703,10 @@ class AudioCapture:
 
     async def stream_generator(self) -> AsyncGenerator[bytes, None]:
         """Asynchronously yield audio chunks as raw 16kHz 16-bit PCM bytes with auto-watchdog recovery."""
-        loop = asyncio.get_event_loop()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = asyncio.get_event_loop()
         empty_strikes = 0
         silence_chunk = b"\x00" * (self.chunk_samples * 2)
 
@@ -659,48 +719,64 @@ class AudioCapture:
             pass
         self._overflow_drops = 0
 
-        while self._running:
-            self._flush_overflow_warning()
-            try:
-                chunk = await loop.run_in_executor(None, self._queue.get, True, 0.2)
+        executor = self._create_executor()
+        self._executor = executor
+        try:
+            while self._running:
                 self._flush_overflow_warning()
-                empty_strikes = 0
-                if self.is_recovering:
-                    self.is_recovering = False
-                    dev_name = self.device_info["name"] if self.device_info else "Default"
-                    logger.info(f"✅ Audio capture resumed normal streaming on '{dev_name}'.")
-                    if self.on_recovery_status:
-                        try:
-                            self.on_recovery_status("recovered", dev_name)
-                        except Exception:
-                            pass
-                if chunk:
-                    yield chunk
-            except queue.Empty:
-                empty_strikes += 1
-                # If starved for > 1.2s (6 strikes * 0.2s):
-                if empty_strikes >= 6 and not self.is_recovering:
-                    self.is_recovering = True
-                    dev_name = self.device_info["name"] if self.device_info else "Audio device"
-                    logger.warning(
-                        f"⚠️ Audio capture starved ({empty_strikes * 0.2:.1f}s). "
-                        f"'{dev_name}' disconnected or buffer starved. Audio watchdog initiating recovery..."
-                    )
-                    if self.on_recovery_status:
-                        try:
-                            self.on_recovery_status("recovering", dev_name)
-                        except Exception:
-                            pass
-                    if not self._recovery_task or self._recovery_task.done():
-                        self._recovery_task = asyncio.create_task(self._auto_recovery_loop())
+                try:
+                    if not self._running or self._executor is not executor:
+                        break
+                    chunk = await loop.run_in_executor(executor, self._queue.get, True, 0.2)
+                    self._flush_overflow_warning()
+                    empty_strikes = 0
+                    if self.is_recovering:
+                        self.is_recovering = False
+                        dev_name = self.device_info["name"] if self.device_info else "Default"
+                        logger.info(f"✅ Audio capture resumed normal streaming on '{dev_name}'.")
+                        if self.on_recovery_status:
+                            try:
+                                self.on_recovery_status("recovered", dev_name)
+                            except Exception:
+                                pass
+                    if chunk:
+                        yield chunk
+                except queue.Empty:
+                    empty_strikes += 1
+                    # If starved for > 1.2s (6 strikes * 0.2s):
+                    if empty_strikes >= 6 and not self.is_recovering:
+                        self.is_recovering = True
+                        dev_name = self.device_info["name"] if self.device_info else "Audio device"
+                        logger.warning(
+                            f"⚠️ Audio capture starved ({empty_strikes * 0.2:.1f}s). "
+                            f"'{dev_name}' disconnected or buffer starved. Audio watchdog initiating recovery..."
+                        )
+                        if self.on_recovery_status:
+                            try:
+                                self.on_recovery_status("recovering", dev_name)
+                            except Exception:
+                                pass
+                        if not self._recovery_task or self._recovery_task.done():
+                            self._recovery_task = asyncio.create_task(self._auto_recovery_loop())
 
-                if self.is_recovering:
-                    # Provide silence padding to keep downstream STT engine alive and warm
-                    yield silence_chunk
-                    await asyncio.sleep(0.1)
-                else:
-                    await asyncio.sleep(0.01)
-            except Exception as e:
-                if self._running:
-                    logger.debug(f"Stream generator error: {e}")
-                break
+                    if self.is_recovering:
+                        # Provide silence padding to keep downstream STT engine alive and warm
+                        yield silence_chunk
+                        await asyncio.sleep(0.1)
+                    else:
+                        await asyncio.sleep(0.01)
+                except RuntimeError:
+                    if not self._running:
+                        break
+                    raise
+                except Exception as e:
+                    if self._running:
+                        logger.debug(f"Stream generator error: {e}")
+                    break
+        finally:
+            if self._executor is executor:
+                self._executor = None
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass

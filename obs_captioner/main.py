@@ -1,5 +1,7 @@
 import argparse
 import asyncio
+import copy
+import inspect
 import logging
 import os
 import signal
@@ -8,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 if sys.platform == "win32":
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -39,6 +41,7 @@ from .updater import UpdateManager
 from .subtitle_recorder import SubtitleRecorder
 from .scheduler import CaptionScheduler
 from .propresenter import ProPresenterClient
+from .translator import SubtitleTranslator
 
 logger = logging.getLogger("obs_captioner")
 
@@ -134,6 +137,8 @@ async def cleanup_resources(
     tray_app=None,
     config=None,
     is_restart: bool = False,
+    translator=None,
+    history=None,
 ):
     """Gracefully stop and flush all captioning pipeline resources."""
     logger.info("Cleaning up resources...")
@@ -160,12 +165,6 @@ async def cleanup_resources(
         except Exception as e:
             logger.debug(f"Error stopping audio capture: {e}")
     if web_server:
-        if getattr(web_server, "translator", None) and hasattr(web_server.translator, "_save_disk_cache"):
-            try:
-                logger.info("Flushing translation cache to disk...")
-                web_server.translator._save_disk_cache()
-            except Exception as e:
-                logger.debug(f"Error saving translator disk cache: {e}")
         try:
             await asyncio.wait_for(web_server.stop(), timeout=1.5)
         except Exception as e:
@@ -196,6 +195,37 @@ async def cleanup_resources(
             await asyncio.wait_for(sink.stop(), timeout=0.8)
         except Exception as e:
             logger.debug(f"Error stopping caption sink: {e}")
+    # Close translator(s) AFTER web_server and sink have stopped so no queued
+    # asyncio.to_thread(dc.get/set) call can reopen SQLite after close().
+    seen_translator_ids = set()
+    for t in (
+        translator,
+        getattr(web_server, "translator", None) if web_server else None,
+        getattr(sink, "translator", None) if sink else None,
+    ):
+        if t is not None and id(t) not in seen_translator_ids:
+            seen_translator_ids.add(id(t))
+            if hasattr(t, "close"):
+                try:
+                    t.close()
+                except Exception as e:
+                    logger.debug(f"Error closing translator: {e}")
+    hist_obj = (
+        history
+        or (getattr(sink, "history", None) if sink else None)
+        or (getattr(web_server, "history", None) if web_server else None)
+    )
+    if hist_obj is not None:
+        if hasattr(hist_obj, "close"):
+            try:
+                hist_obj.close()
+            except Exception as e:
+                logger.debug(f"Error closing transcript history: {e}")
+        elif hasattr(hist_obj, "flush_disk"):
+            try:
+                hist_obj.flush_disk()
+            except Exception as e:
+                logger.debug(f"Error flushing transcript history: {e}")
     if obs_client:
         try:
             await asyncio.wait_for(obs_client.close(), timeout=0.8)
@@ -326,6 +356,105 @@ _module_get_app_status = get_app_status
 _module_get_model_detail = get_model_detail
 
 
+def _should_reload_engine(
+    new_cfg: AppConfig,
+    *,
+    active_engine_type: str,
+    active_preferred_gpu: str,
+    active_vosk_model: str,
+    active_whisper_model: str,
+    active_moonshine_model: str,
+    active_gemini_key: str,
+    active_gemini_model: str,
+    active_bandwidth_key: str,
+    active_sherpa_model: str,
+    active_sherpa_path: str,
+    active_sherpa_threads: int,
+    active_sherpa_device: str,
+    active_parakeet_model: str,
+    active_parakeet_device: str,
+    active_parakeet_threads: int,
+    active_sensevoice_model: str,
+    active_sensevoice_device: str,
+    active_sensevoice_threads: int,
+    active_sensevoice_events: bool,
+    active_sensevoice_language: str,
+    active_interpreter_mode: bool,
+    active_translation_target: str,
+    fallback_active: bool,
+    engine_switch_error: Any = None,
+    initialized: bool = True,
+    engine: Any = object(),
+) -> bool:
+    """Return True if a config update requires reloading/switching the active STT engine.
+
+    While emergency fallback is active, unrelated config updates (e.g. overlay style,
+    OBS, or audio) must NOT tear down the working fallback engine or retry on stale
+    engine_switch_error. Only explicit engine/model/GPU/API-key/interpreter changes
+    should trigger a reload during fallback.
+    """
+    engine_settings_changed = (
+        new_cfg.general.engine != active_engine_type
+        or (getattr(new_cfg.general, "preferred_gpu", "auto") != active_preferred_gpu)
+        or (new_cfg.general.engine == "vosk" and new_cfg.vosk.model_name != active_vosk_model)
+        or (new_cfg.general.engine == "local_whisper" and new_cfg.local_whisper.model_size != active_whisper_model)
+        or (new_cfg.general.engine == "moonshine" and new_cfg.moonshine.model_name != active_moonshine_model)
+        or (
+            new_cfg.general.engine == "gemini_live"
+            and (
+                new_cfg.gemini_live.api_key != active_gemini_key
+                or new_cfg.gemini_live.model != active_gemini_model
+            )
+        )
+        or (new_cfg.general.engine == "bandwidth" and new_cfg.bandwidth.api_key != active_bandwidth_key)
+        or (
+            new_cfg.general.engine in ("sherpa", "sherpa_onnx", "zipformer")
+            and (
+                new_cfg.sherpa.model_name != active_sherpa_model
+                or new_cfg.sherpa.model_path != active_sherpa_path
+                or new_cfg.sherpa.num_threads != active_sherpa_threads
+                or new_cfg.sherpa.device != active_sherpa_device
+            )
+        )
+        or (
+            new_cfg.general.engine in ("parakeet", "nemo", "nemo_parakeet", "fastconformer")
+            and (
+                new_cfg.parakeet.model_name != active_parakeet_model
+                or new_cfg.parakeet.device != active_parakeet_device
+                or new_cfg.parakeet.num_threads != active_parakeet_threads
+            )
+        )
+        or (
+            new_cfg.general.engine in ("sensevoice", "funasr")
+            and (
+                new_cfg.sensevoice.model_name != active_sensevoice_model
+                or new_cfg.sensevoice.device != active_sensevoice_device
+                or new_cfg.sensevoice.num_threads != active_sensevoice_threads
+                or new_cfg.sensevoice.detect_events != active_sensevoice_events
+                or new_cfg.sensevoice.language != active_sensevoice_language
+            )
+        )
+        or (
+            new_cfg.general.engine == "gemini_live"
+            and (
+                getattr(new_cfg.translation, "interpreter_mode", False) != active_interpreter_mode
+                or (
+                    getattr(new_cfg.translation, "interpreter_mode", False)
+                    and getattr(new_cfg.translation, "target_language", "es") != active_translation_target
+                )
+            )
+        )
+    )
+    if fallback_active and engine is not None:
+        return engine_settings_changed
+    return (
+        engine_settings_changed
+        or (engine_switch_error is not None)
+        or (not initialized)
+        or (engine is None)
+    )
+
+
 async def main_async(args):
     """Main async execution loop."""
     config: AppConfig = load_config(args.config)
@@ -379,6 +508,13 @@ async def main_async(args):
 
     # 2. State & Control references
     audio_capture = AudioCapture(config.audio)
+    shared_translator = SubtitleTranslator(
+        config.translation,
+        api_key_resolver=lambda: (
+            getattr(config.gemini_live, "api_key", "")
+            or getattr(config.summary, "gemini_api_key", "")
+        ),
+    )
     sink = None
     engine = None
     initialized = False
@@ -434,129 +570,11 @@ async def main_async(args):
             engine_switch_status=engine_switch_status,
             engine_switch_target=engine_switch_target,
             engine_switch_error=engine_switch_error,
-            sink=sink if 'sink' in locals() else None,
-            history=history if 'history' in locals() else None,
+            sink=sink,
+            history=history,
         )
 
-    async def switch_engine_async(new_cfg: AppConfig):
-        nonlocal engine, initialized, is_switching_engine, engine_switch_status, engine_switch_target, engine_switch_error, fallback_active
-        nonlocal active_engine_type, active_vosk_model, active_whisper_model, active_moonshine_model, active_gemini_key, active_gemini_model, active_bandwidth_key
-        nonlocal active_sherpa_model, active_sherpa_path, active_sherpa_threads, active_sherpa_device
-        nonlocal active_parakeet_model, active_parakeet_device, active_parakeet_threads
-        nonlocal active_sensevoice_model, active_sensevoice_device, active_sensevoice_threads, active_sensevoice_events, active_sensevoice_language
-        async with engine_lock:
-            is_switching_engine = True
-            engine_switch_error = None
-            target_name = get_model_detail(new_cfg)
-            engine_switch_target = target_name
-            engine_switch_status = f"Preparing to load {target_name}..."
-
-            async def broadcast_status(text: str, is_err: bool = False):
-                nonlocal engine_switch_status, engine_switch_error
-                engine_switch_status = text
-                if is_err:
-                    engine_switch_error = text
-                if web_server:
-                    await web_server.broadcast_control({
-                        "type": "engine_switching_status",
-                        "is_switching": is_switching_engine,
-                        "status_text": text,
-                        "target_engine": new_cfg.general.engine,
-                        "target_name": target_name,
-                        "is_error": is_err,
-                    })
-
-            def status_callback(msg: str):
-                logger.info(f"Engine status update: {msg}")
-                asyncio.run_coroutine_threadsafe(broadcast_status(msg, is_err="❌" in msg), loop)
-
-            try:
-                await broadcast_status("Stopping previous recognition engine & releasing RAM...")
-                if engine:
-                    logger.info(f"Stopping active engine: {engine.name}...")
-                    await engine.stop()
-                    engine = None
-                    # Wait briefly for run_pipeline() to exit start_streaming() and release audio generator
-                    wait_deadline = time.monotonic() + 1.0
-                    while is_streaming_in_pipeline and time.monotonic() < wait_deadline:
-                        await asyncio.sleep(0.05)
-                    from .hardware import release_stt_memory
-                    release_stt_memory()
-                    await asyncio.sleep(0.05)
-
-                await broadcast_status(f"Initializing {target_name} (checking cache / downloading weights)...")
-                logger.info(f"Instantiating new STT engine for: {new_cfg.general.engine}...")
-                new_eng = create_engine(new_cfg)
-                wire_engine_callbacks(new_eng)
-                init_ok = await new_eng.initialize(status_callback=status_callback)
-                if init_ok:
-                    engine = new_eng
-                    initialized = True
-                    fallback_active = False
-                    engine_switch_error = None
-                    engine_switch_status = f"✅ {engine.name} ready!"
-                    active_engine_type = new_cfg.general.engine
-                    active_vosk_model = new_cfg.vosk.model_name
-                    active_whisper_model = new_cfg.local_whisper.model_size
-                    active_moonshine_model = new_cfg.moonshine.model_name
-                    active_gemini_key = new_cfg.gemini_live.api_key
-                    active_gemini_model = new_cfg.gemini_live.model
-                    active_bandwidth_key = new_cfg.bandwidth.api_key
-                    active_sherpa_model = new_cfg.sherpa.model_name
-                    active_sherpa_path = new_cfg.sherpa.model_path
-                    active_sherpa_threads = new_cfg.sherpa.num_threads
-                    active_sherpa_device = new_cfg.sherpa.device
-                    active_parakeet_model = new_cfg.parakeet.model_name
-                    active_parakeet_device = new_cfg.parakeet.device
-                    active_parakeet_threads = new_cfg.parakeet.num_threads
-                    active_sensevoice_model = new_cfg.sensevoice.model_name
-                    active_sensevoice_device = new_cfg.sensevoice.device
-                    active_sensevoice_threads = new_cfg.sensevoice.num_threads
-                    active_sensevoice_events = new_cfg.sensevoice.detect_events
-                    active_sensevoice_language = new_cfg.sensevoice.language
-                    active_preferred_gpu = getattr(new_cfg.general, "preferred_gpu", "auto")
-                    logger.info(f"✅ STT engine switched to: {engine.name} ({get_model_detail(new_cfg)})")
-                    if web_server:
-                        await web_server.broadcast_control({
-                            "type": "engine_changed",
-                            "engine": new_cfg.general.engine,
-                            "engine_name": engine.name,
-                            "model_detail": get_model_detail(new_cfg),
-                        })
-                else:
-                    err_msg = engine_switch_error or f"Failed to initialize '{target_name}'. See server logs for details."
-                    await broadcast_status(err_msg, is_err=True)
-                    logger.error(f"Failed to initialize engine '{new_eng.name}'. Restoring previous working engine...")
-                    await new_eng.stop()
-                    new_eng = None
-                    from .hardware import release_stt_memory
-                    release_stt_memory()
-                    try:
-                        fallback_eng = create_engine(config)
-                        if await fallback_eng.initialize():
-                            engine = fallback_eng
-                            wire_engine_callbacks(engine)
-                            initialized = True
-                            fallback_active = False
-                            logger.info(f"Restored previous engine: {engine.name}")
-                    except Exception as fe:
-                        logger.warning(f"Could not restore previous engine: {fe}")
-            except Exception as e:
-                err_msg = f"Error during engine switch: {e}"
-                await broadcast_status(err_msg, is_err=True)
-                logger.error(f"Error during engine switch: {e}", exc_info=True)
-            finally:
-                is_switching_engine = False
-                if web_server:
-                    await web_server.broadcast_control({
-                        "type": "engine_switching_status",
-                        "is_switching": False,
-                        "status_text": engine_switch_status,
-                        "target_engine": new_cfg.general.engine,
-                        "target_name": target_name,
-                        "is_error": bool(engine_switch_error),
-                    })
-
+    last_working_config: AppConfig = copy.deepcopy(config)
     active_preferred_gpu = getattr(config.general, "preferred_gpu", "auto")
     active_engine_type = config.general.engine
     active_vosk_model = config.vosk.model_name
@@ -581,15 +599,180 @@ async def main_async(args):
     active_translation_target = getattr(config.translation, 'target_language', 'es')
     propresenter_client = None  # Created after the web server starts; stays None until then.
 
-    def on_config_updated(new_cfg: AppConfig):
-        nonlocal config, active_preferred_gpu, active_engine_type, active_vosk_model, active_whisper_model, active_moonshine_model, active_gemini_key, active_gemini_model, active_bandwidth_key
+    def _sync_active_engine_tracking(cfg: AppConfig) -> None:
+        nonlocal active_preferred_gpu, active_engine_type, active_vosk_model, active_whisper_model, active_moonshine_model
+        nonlocal active_gemini_key, active_gemini_model, active_bandwidth_key
         nonlocal active_sherpa_model, active_sherpa_path, active_sherpa_threads, active_sherpa_device
         nonlocal active_parakeet_model, active_parakeet_device, active_parakeet_threads
         nonlocal active_sensevoice_model, active_sensevoice_device, active_sensevoice_threads, active_sensevoice_events, active_sensevoice_language
         nonlocal active_interpreter_mode, active_translation_target
+        active_preferred_gpu = getattr(cfg.general, "preferred_gpu", "auto")
+        active_engine_type = cfg.general.engine
+        active_vosk_model = cfg.vosk.model_name
+        active_whisper_model = cfg.local_whisper.model_size
+        active_moonshine_model = cfg.moonshine.model_name
+        active_gemini_key = cfg.gemini_live.api_key
+        active_gemini_model = cfg.gemini_live.model
+        active_bandwidth_key = cfg.bandwidth.api_key
+        active_sherpa_model = cfg.sherpa.model_name
+        active_sherpa_path = cfg.sherpa.model_path
+        active_sherpa_threads = cfg.sherpa.num_threads
+        active_sherpa_device = cfg.sherpa.device
+        active_parakeet_model = cfg.parakeet.model_name
+        active_parakeet_device = cfg.parakeet.device
+        active_parakeet_threads = cfg.parakeet.num_threads
+        active_sensevoice_model = cfg.sensevoice.model_name
+        active_sensevoice_device = cfg.sensevoice.device
+        active_sensevoice_threads = cfg.sensevoice.num_threads
+        active_sensevoice_events = cfg.sensevoice.detect_events
+        active_sensevoice_language = cfg.sensevoice.language
+        active_interpreter_mode = getattr(cfg.translation, 'interpreter_mode', False)
+        active_translation_target = getattr(cfg.translation, 'target_language', 'es')
+
+    async def switch_engine_async(new_cfg: AppConfig, prev_cfg: Optional[AppConfig] = None):
+        nonlocal config, last_working_config, engine, initialized, is_switching_engine, engine_switch_status, engine_switch_target, engine_switch_error, fallback_active
+        async with engine_lock:
+            is_switching_engine = True
+            engine_switch_error = None
+            restore_cfg = copy.deepcopy(last_working_config or prev_cfg or config)
+            was_fallback_active = fallback_active
+            target_name = get_model_detail(new_cfg)
+            engine_switch_target = target_name
+            engine_switch_status = f"Preparing to load {target_name}..."
+
+            async def broadcast_status(text: str, is_err: bool = False):
+                nonlocal engine_switch_status, engine_switch_error
+                engine_switch_status = text
+                if is_err:
+                    engine_switch_error = text
+                if web_server:
+                    await web_server.broadcast_control({
+                        "type": "engine_switching_status",
+                        "is_switching": is_switching_engine,
+                        "status_text": text,
+                        "target_engine": new_cfg.general.engine,
+                        "target_name": target_name,
+                        "is_error": is_err,
+                    })
+
+            def status_callback(msg: str):
+                logger.info(f"Engine status update: {msg}")
+                asyncio.run_coroutine_threadsafe(broadcast_status(msg, is_err="❌" in msg), loop)
+
+            async def _restore_previous_engine():
+                nonlocal config, last_working_config, engine, initialized, fallback_active
+                try:
+                    if was_fallback_active:
+                        fb_target = getattr(restore_cfg.general, "fallback_engine", "vosk")
+                        if fb_target and fb_target != "none":
+                            fallback_eng = create_engine(restore_cfg, override_engine=fb_target)
+                        else:
+                            fallback_eng = create_engine(restore_cfg)
+                    else:
+                        fallback_eng = create_engine(restore_cfg)
+                    if await fallback_eng.initialize():
+                        engine = fallback_eng
+                        wire_engine_callbacks(engine)
+                        initialized = True
+                        fallback_active = was_fallback_active
+                        config = copy.deepcopy(restore_cfg)
+                        if web_server is not None and getattr(web_server, "config", None) is not None:
+                            web_server.config = config
+                        last_working_config = copy.deepcopy(restore_cfg)
+                        _sync_active_engine_tracking(restore_cfg)
+                        logger.info(f"Restored previous engine: {engine.name}")
+                    else:
+                        try:
+                            await fallback_eng.stop()
+                        except Exception:
+                            pass
+                        fallback_active = False
+                        initialized = False
+                except Exception as fe:
+                    logger.warning(f"Could not restore previous engine: {fe}")
+                    fallback_active = False
+                    initialized = False
+
+            new_eng = None
+            try:
+                await broadcast_status("Stopping previous recognition engine & releasing RAM...")
+                if engine:
+                    logger.info(f"Stopping active engine: {engine.name}...")
+                    await engine.stop()
+                    engine = None
+                    # Wait briefly for run_pipeline() to exit start_streaming() and release audio generator
+                    wait_deadline = time.monotonic() + 1.0
+                    while is_streaming_in_pipeline and time.monotonic() < wait_deadline:
+                        await asyncio.sleep(0.05)
+                    from .hardware import release_stt_memory
+                    release_stt_memory()
+                    await asyncio.sleep(0.05)
+
+                await broadcast_status(f"Initializing {target_name} (checking cache / downloading weights)...")
+                logger.info(f"Instantiating new STT engine for: {new_cfg.general.engine}...")
+                new_eng = create_engine(new_cfg)
+                wire_engine_callbacks(new_eng)
+                init_ok = await new_eng.initialize(status_callback=status_callback)
+                if init_ok:
+                    engine = new_eng
+                    new_eng = None
+                    initialized = True
+                    fallback_active = False
+                    engine_switch_error = None
+                    engine_switch_status = f"✅ {engine.name} ready!"
+                    last_working_config = copy.deepcopy(new_cfg)
+                    _sync_active_engine_tracking(new_cfg)
+                    logger.info(f"✅ STT engine switched to: {engine.name} ({get_model_detail(new_cfg)})")
+                    if web_server:
+                        await web_server.broadcast_control({
+                            "type": "engine_changed",
+                            "engine": new_cfg.general.engine,
+                            "engine_name": engine.name,
+                            "model_detail": get_model_detail(new_cfg),
+                        })
+                else:
+                    err_msg = engine_switch_error or f"Failed to initialize '{target_name}'. See server logs for details."
+                    await broadcast_status(err_msg, is_err=True)
+                    logger.error(f"Failed to initialize engine '{new_eng.name}'. Restoring previous working engine...")
+                    await new_eng.stop()
+                    new_eng = None
+                    from .hardware import release_stt_memory
+                    release_stt_memory()
+                    await _restore_previous_engine()
+            except Exception as e:
+                err_msg = f"Error during engine switch: {e}"
+                await broadcast_status(err_msg, is_err=True)
+                logger.error(f"Error during engine switch: {e}", exc_info=True)
+                if new_eng is not None:
+                    try:
+                        await new_eng.stop()
+                    except Exception:
+                        pass
+                    new_eng = None
+                from .hardware import release_stt_memory
+                release_stt_memory()
+                await _restore_previous_engine()
+            finally:
+                is_switching_engine = False
+                if web_server:
+                    await web_server.broadcast_control({
+                        "type": "engine_switching_status",
+                        "is_switching": False,
+                        "status_text": engine_switch_status,
+                        "target_engine": new_cfg.general.engine,
+                        "target_name": target_name,
+                        "is_error": bool(engine_switch_error),
+                    })
+
+    def on_config_updated(new_cfg: AppConfig):
+        nonlocal config, last_working_config
+        nonlocal active_interpreter_mode, active_translation_target
         nonlocal auto_muted_by_automation, is_paused
 
+        prev_cfg = copy.deepcopy(last_working_config)
         config = new_cfg
+        if shared_translator is not None:
+            shared_translator.config = new_cfg.translation
         if sink:
             sink.update_config(new_cfg)
         if subtitle_recorder:
@@ -628,7 +811,18 @@ async def main_async(args):
                 except Exception as pe:
                     logger.warning(f"Could not restart ProPresenter/Proclaim sync: {pe}")
         if audio_capture:
-            audio_capture.update_device(new_cfg.audio)
+            if hasattr(audio_capture, "update_device_async") and loop.is_running():
+                fut = asyncio.run_coroutine_threadsafe(
+                    audio_capture.update_device_async(new_cfg.audio),
+                    loop,
+                )
+                fut.add_done_callback(
+                    lambda f: logger.debug(f"Async audio device update error: {f.exception()}")
+                    if not f.cancelled() and f.exception() is not None
+                    else None
+                )
+            else:
+                audio_capture.update_device(new_cfg.audio)
         if engine:
             if hasattr(engine, "config"):
                 engine.config = new_cfg
@@ -636,30 +830,46 @@ async def main_async(args):
                 engine.vad.update_config(new_cfg.audio)
         logger.info("Configuration hot-reloaded.")
 
-        needs_engine_reload = (
-            new_cfg.general.engine != active_engine_type
-            or (getattr(new_cfg.general, "preferred_gpu", "auto") != active_preferred_gpu)
-            or (new_cfg.general.engine == "vosk" and new_cfg.vosk.model_name != active_vosk_model)
-            or (new_cfg.general.engine == "local_whisper" and new_cfg.local_whisper.model_size != active_whisper_model)
-            or (new_cfg.general.engine == "moonshine" and new_cfg.moonshine.model_name != active_moonshine_model)
-            or (new_cfg.general.engine == "gemini_live" and (new_cfg.gemini_live.api_key != active_gemini_key or new_cfg.gemini_live.model != active_gemini_model))
-            or (new_cfg.general.engine == "bandwidth" and new_cfg.bandwidth.api_key != active_bandwidth_key)
-            or (new_cfg.general.engine in ("sherpa", "sherpa_onnx", "zipformer") and (new_cfg.sherpa.model_name != active_sherpa_model or new_cfg.sherpa.model_path != active_sherpa_path or new_cfg.sherpa.num_threads != active_sherpa_threads or new_cfg.sherpa.device != active_sherpa_device))
-            or (new_cfg.general.engine in ("parakeet", "nemo", "nemo_parakeet", "fastconformer") and (new_cfg.parakeet.model_name != active_parakeet_model or new_cfg.parakeet.device != active_parakeet_device or new_cfg.parakeet.num_threads != active_parakeet_threads))
-            or (new_cfg.general.engine in ("sensevoice", "funasr") and (new_cfg.sensevoice.model_name != active_sensevoice_model or new_cfg.sensevoice.device != active_sensevoice_device or new_cfg.sensevoice.num_threads != active_sensevoice_threads or new_cfg.sensevoice.detect_events != active_sensevoice_events or new_cfg.sensevoice.language != active_sensevoice_language))
-            or (engine_switch_error is not None)
-            or bool(fallback_active)
-            or (not initialized)
-            or (engine is None)
+        needs_engine_reload = _should_reload_engine(
+            new_cfg,
+            active_engine_type=active_engine_type,
+            active_preferred_gpu=active_preferred_gpu,
+            active_vosk_model=active_vosk_model,
+            active_whisper_model=active_whisper_model,
+            active_moonshine_model=active_moonshine_model,
+            active_gemini_key=active_gemini_key,
+            active_gemini_model=active_gemini_model,
+            active_bandwidth_key=active_bandwidth_key,
+            active_sherpa_model=active_sherpa_model,
+            active_sherpa_path=active_sherpa_path,
+            active_sherpa_threads=active_sherpa_threads,
+            active_sherpa_device=active_sherpa_device,
+            active_parakeet_model=active_parakeet_model,
+            active_parakeet_device=active_parakeet_device,
+            active_parakeet_threads=active_parakeet_threads,
+            active_sensevoice_model=active_sensevoice_model,
+            active_sensevoice_device=active_sensevoice_device,
+            active_sensevoice_threads=active_sensevoice_threads,
+            active_sensevoice_events=active_sensevoice_events,
+            active_sensevoice_language=active_sensevoice_language,
+            active_interpreter_mode=active_interpreter_mode,
+            active_translation_target=active_translation_target,
+            fallback_active=fallback_active,
+            engine_switch_error=engine_switch_error,
+            initialized=initialized,
+            engine=engine,
         )
-        if (new_cfg.general.engine == 'gemini_live' and (getattr(new_cfg.translation, 'interpreter_mode', False) != active_interpreter_mode or (getattr(new_cfg.translation, 'interpreter_mode', False) and getattr(new_cfg.translation, 'target_language', 'es') != active_translation_target))):
-            needs_engine_reload = True
         active_interpreter_mode = getattr(new_cfg.translation, 'interpreter_mode', False)
         active_translation_target = getattr(new_cfg.translation, 'target_language', 'es')
 
         if needs_engine_reload:
             logger.info(f"STT engine change requested: {active_engine_type} -> {new_cfg.general.engine}. Hot-switching engine...")
-            asyncio.run_coroutine_threadsafe(switch_engine_async(new_cfg), loop)
+            asyncio.run_coroutine_threadsafe(
+                switch_engine_async(copy.deepcopy(new_cfg), prev_cfg=prev_cfg),
+                loop,
+            )
+        elif initialized and engine is not None and not fallback_active:
+            last_working_config = copy.deepcopy(new_cfg)
 
     def on_start_requested(_from_automation: bool = False):
         nonlocal is_paused, auto_muted_by_automation
@@ -761,8 +971,7 @@ async def main_async(args):
                 logger.debug(f"Periodic memory trim error: {me}")
 
     if config.overlay.enabled:
-
-        web_server = WebOverlayServer(
+        server_kwargs = dict(
             config=config,
             history=history,
             on_config_updated=on_config_updated,
@@ -777,6 +986,21 @@ async def main_async(args):
             subtitle_recorder=subtitle_recorder,
             on_trim_memory=on_trim_memory,
         )
+        try:
+            if "translator" in inspect.signature(WebOverlayServer.__init__).parameters:
+                server_kwargs["translator"] = shared_translator
+        except (TypeError, ValueError):
+            pass
+
+        web_server = WebOverlayServer(**server_kwargs)
+        existing_ws_translator = getattr(web_server, "translator", None)
+        if existing_ws_translator is not None and existing_ws_translator is not shared_translator:
+            if hasattr(existing_ws_translator, "close"):
+                try:
+                    existing_ws_translator.close()
+                except Exception as te:
+                    logger.debug(f"Error closing redundant WebOverlayServer translator: {te}")
+            web_server.translator = shared_translator
         await web_server.start()
 
     # 3b. Initialize Caption Scheduler (auto-stop timers & recurring weekly schedules)
@@ -880,6 +1104,7 @@ async def main_async(args):
         twitch_bot=twitch_bot,
         is_paused=lambda: is_paused,
         subtitle_recorder=subtitle_recorder,
+        translator=shared_translator,
     )
 
     # 6. Initialize STT Engine
@@ -924,6 +1149,11 @@ async def main_async(args):
             try:
                 fallback_eng = create_engine(config, override_engine=fallback_target)
                 if await fallback_eng.initialize():
+                    if engine:
+                        try:
+                            await engine.stop()
+                        except Exception:
+                            pass
                     engine = fallback_eng
                     wire_engine_callbacks(engine)
                     initialized = True
@@ -1193,14 +1423,15 @@ async def main_async(args):
         fallback engine, which lets its `start_streaming()` return so
         `run_pipeline()` loops straight into streaming on the restored primary.
         """
-        nonlocal engine, fallback_active, engine_switch_status, active_gemini_model
+        nonlocal engine, initialized, fallback_active, engine_switch_status, engine_switch_error, last_working_config
         while fallback_active and not is_paused and not shutdown_event.is_set():
             await asyncio.sleep(15.0)
-            if not (fallback_active and not is_paused and not shutdown_event.is_set()):
+            if not (fallback_active and not is_paused and not shutdown_event.is_set()) or is_switching_engine:
                 break
+            probe_target = config.general.engine
             probe_eng = None
             try:
-                probe_eng = create_engine(config, override_engine=config.general.engine)
+                probe_eng = create_engine(config, override_engine=probe_target)
                 try:
                     restored = await probe_eng.initialize()
                 except asyncio.CancelledError:
@@ -1213,8 +1444,18 @@ async def main_async(args):
                 except Exception:
                     restored = False
                 if restored:
-                    logger.info(f"✅ Primary cloud engine ({config.general.engine}) is back online! Restoring from emergency fallback...")
+                    restored_name = None
+                    restored_status = None
                     async with engine_lock:
+                        if (
+                            not fallback_active
+                            or is_paused
+                            or shutdown_event.is_set()
+                            or is_switching_engine
+                            or config.general.engine != probe_target
+                        ):
+                            break
+                        logger.info(f"✅ Primary cloud engine ({probe_target}) is back online! Restoring from emergency fallback...")
                         if engine:
                             try:
                                 await engine.stop()
@@ -1223,15 +1464,21 @@ async def main_async(args):
                         engine = probe_eng
                         probe_eng = None  # Ownership transferred; skip stop in finally.
                         wire_engine_callbacks(engine)
+                        initialized = True
                         fallback_active = False
-                        active_gemini_model = config.gemini_live.model
+                        engine_switch_error = None
+                        last_working_config = copy.deepcopy(config)
+                        _sync_active_engine_tracking(config)
                         engine_switch_status = f"✅ {engine.name} restored and ready!"
-                        logger.info(f"STT primary restored: {engine.name}")
+                        restored_name = engine.name
+                        restored_status = engine_switch_status
+                        logger.info(f"STT primary restored: {restored_name}")
+                    if restored_name is not None:
                         try:
                             from .hardware import send_os_notification
                             send_os_notification(
                                 "VoxStream Engine Restored",
-                                f"Primary engine ({config.general.engine}) is back online and restored.",
+                                f"Primary engine ({probe_target}) is back online and restored.",
                                 tray_icon=getattr(tray_app, "_icon", None) if tray_app else None,
                             )
                         except Exception:
@@ -1239,12 +1486,12 @@ async def main_async(args):
                         if web_server:
                             await web_server.broadcast_control({
                                 "type": "emergency_fallback_restored",
-                                "primary_engine": config.general.engine,
-                                "primary_name": engine.name,
-                                "primary_model_detail": get_model_detail(config, eng_override=config.general.engine),
-                                "status_text": engine_switch_status,
+                                "primary_engine": probe_target,
+                                "primary_name": restored_name,
+                                "primary_model_detail": get_model_detail(config, eng_override=probe_target),
+                                "status_text": restored_status,
                             })
-                    break
+                        break
             except asyncio.CancelledError:
                 break
             except Exception as pe:
@@ -1257,7 +1504,7 @@ async def main_async(args):
                         pass
 
     async def run_pipeline():
-        nonlocal initialized, engine_switch_status, engine, fallback_active, is_streaming_in_pipeline, active_gemini_model
+        nonlocal initialized, engine_switch_status, engine_switch_error, engine, fallback_active, is_streaming_in_pipeline, last_working_config
         last_engine_retry = 0.0
         last_primary_probe = 0.0
         while not shutdown_event.is_set():
@@ -1270,24 +1517,45 @@ async def main_async(args):
                 now = time.monotonic()
                 if now - last_primary_probe >= 15.0:
                     last_primary_probe = now
+                    probe_target = config.general.engine
+                    probe_eng = None
                     try:
-                        probe_eng = create_engine(config, override_engine=config.general.engine)
+                        probe_eng = create_engine(config, override_engine=probe_target)
                         if await probe_eng.initialize():
-                            logger.info(f"✅ Primary cloud engine ({config.general.engine}) is back online! Restoring from emergency fallback...")
+                            restored_name = None
+                            restored_status = None
                             async with engine_lock:
-                                if engine:
-                                    await engine.stop()
-                                engine = probe_eng
-                                wire_engine_callbacks(engine)
-                                fallback_active = False
-                                active_gemini_model = config.gemini_live.model
-                                engine_switch_status = f"✅ {engine.name} restored and ready!"
-                                logger.info(f"STT primary restored: {engine.name}")
+                                if (
+                                    fallback_active
+                                    and not is_paused
+                                    and not shutdown_event.is_set()
+                                    and not is_switching_engine
+                                    and config.general.engine == probe_target
+                                ):
+                                    logger.info(f"✅ Primary cloud engine ({probe_target}) is back online! Restoring from emergency fallback...")
+                                    if engine:
+                                        try:
+                                            await engine.stop()
+                                        except Exception:
+                                            pass
+                                    engine = probe_eng
+                                    probe_eng = None  # Ownership transferred; skip stop in finally.
+                                    wire_engine_callbacks(engine)
+                                    initialized = True
+                                    fallback_active = False
+                                    engine_switch_error = None
+                                    last_working_config = copy.deepcopy(config)
+                                    _sync_active_engine_tracking(config)
+                                    engine_switch_status = f"✅ {engine.name} restored and ready!"
+                                    restored_name = engine.name
+                                    restored_status = engine_switch_status
+                                    logger.info(f"STT primary restored: {restored_name}")
+                            if restored_name is not None:
                                 try:
                                     from .hardware import send_os_notification
                                     send_os_notification(
                                         "VoxStream Engine Restored",
-                                        f"Primary engine ({config.general.engine}) is back online and restored.",
+                                        f"Primary engine ({probe_target}) is back online and restored.",
                                         tray_icon=getattr(tray_app, "_icon", None) if tray_app else None,
                                     )
                                 except Exception:
@@ -1295,34 +1563,58 @@ async def main_async(args):
                                 if web_server:
                                     await web_server.broadcast_control({
                                         "type": "emergency_fallback_restored",
-                                        "primary_engine": config.general.engine,
-                                        "primary_name": engine.name,
-                                        "primary_model_detail": get_model_detail(config, eng_override=config.general.engine),
-                                        "status_text": engine_switch_status,
+                                        "primary_engine": probe_target,
+                                        "primary_name": restored_name,
+                                        "primary_model_detail": get_model_detail(config, eng_override=probe_target),
+                                        "status_text": restored_status,
                                     })
+                    except asyncio.CancelledError:
+                        break
                     except Exception as pe:
                         logger.debug(f"Primary engine probe check: {pe}")
+                    finally:
+                        if probe_eng is not None:
+                            try:
+                                await probe_eng.stop()
+                            except Exception:
+                                pass
 
             if not initialized:
                 now = time.monotonic()
                 if now - last_engine_retry >= ENGINE_INIT_RETRY_INTERVAL:
                     last_engine_retry = now
+                    target_eng = engine
+                    if target_eng is None:
+                        await asyncio.sleep(0.5)
+                        continue
                     logger.info("Engine not initialized — retrying background initialization...")
                     try:
-                        retry_ok = await engine.initialize(status_callback=initial_status_cb)
+                        retry_ok = await target_eng.initialize(status_callback=initial_status_cb)
                         if retry_ok:
-                            initialized = True
-                            active_gemini_model = config.gemini_live.model
-                            engine_switch_status = f"✅ {engine.name} ready!"
-                            logger.info(f"✅ Engine background re-initialization succeeded: {engine.name}")
-                            if web_server:
+                            reinit_name = None
+                            reinit_status = None
+                            async with engine_lock:
+                                if (
+                                    engine is target_eng
+                                    and not is_switching_engine
+                                    and not shutdown_event.is_set()
+                                ):
+                                    initialized = True
+                                    engine_switch_error = None
+                                    last_working_config = copy.deepcopy(config)
+                                    _sync_active_engine_tracking(config)
+                                    engine_switch_status = f"✅ {target_eng.name} ready!"
+                                    reinit_name = target_eng.name
+                                    reinit_status = engine_switch_status
+                                    logger.info(f"✅ Engine background re-initialization succeeded: {reinit_name}")
+                            if reinit_name is not None and web_server:
                                 asyncio.run_coroutine_threadsafe(
                                     web_server.broadcast_control({
                                         "type": "engine_switching_status",
                                         "is_switching": False,
-                                        "status_text": engine_switch_status,
+                                        "status_text": reinit_status,
                                         "target_engine": config.general.engine,
-                                        "target_name": engine.name,
+                                        "target_name": reinit_name,
                                     }),
                                     loop,
                                 )
@@ -1335,37 +1627,64 @@ async def main_async(args):
                                 and not fallback_active
                             ):
                                 logger.warning(f"Primary engine retry failed. Activating emergency fallback ({fallback_target})...")
+                                fallback_eng = None
                                 try:
                                     fallback_eng = create_engine(config, override_engine=fallback_target)
                                     if await fallback_eng.initialize():
-                                        engine = fallback_eng
-                                        wire_engine_callbacks(engine)
-                                        initialized = True
-                                        fallback_active = True
-                                        engine_switch_status = f"⚠️ Emergency offline engine active: {engine.name}"
-                                        try:
-                                            from .hardware import send_os_notification
-                                            send_os_notification(
-                                                "VoxStream Emergency Failover",
-                                                f"Primary engine retry failed. Activated emergency fallback ({engine.name}).",
-                                                tray_icon=getattr(tray_app, "_icon", None) if tray_app else None,
-                                            )
-                                        except Exception:
-                                            pass
-                                        if web_server:
-                                            asyncio.run_coroutine_threadsafe(
-                                                web_server.broadcast_control({
-                                                    "type": "emergency_fallback_activated",
-                                                    "primary_engine": config.general.engine,
-                                                    "fallback_engine": fallback_target,
-                                                    "fallback_name": engine.name,
-                                                    "fallback_model_detail": get_model_detail(config, eng_override=fallback_target),
-                                                    "status_text": engine_switch_status,
-                                                }),
-                                                loop,
-                                            )
+                                        activated_name = None
+                                        activated_status = None
+                                        async with engine_lock:
+                                            if (
+                                                engine is target_eng
+                                                and not is_switching_engine
+                                                and not fallback_active
+                                                and not shutdown_event.is_set()
+                                            ):
+                                                if engine:
+                                                    try:
+                                                        await engine.stop()
+                                                    except Exception:
+                                                        pass
+                                                engine = fallback_eng
+                                                fallback_eng = None  # Ownership transferred.
+                                                wire_engine_callbacks(engine)
+                                                initialized = True
+                                                fallback_active = True
+                                                engine_switch_status = f"⚠️ Emergency offline engine active: {engine.name}"
+                                                activated_name = engine.name
+                                                activated_status = engine_switch_status
+                                        if activated_name is not None:
+                                            try:
+                                                from .hardware import send_os_notification
+                                                send_os_notification(
+                                                    "VoxStream Emergency Failover",
+                                                    f"Primary engine retry failed. Activated emergency fallback ({activated_name}).",
+                                                    tray_icon=getattr(tray_app, "_icon", None) if tray_app else None,
+                                                )
+                                            except Exception:
+                                                pass
+                                            if web_server:
+                                                asyncio.run_coroutine_threadsafe(
+                                                    web_server.broadcast_control({
+                                                        "type": "emergency_fallback_activated",
+                                                        "primary_engine": config.general.engine,
+                                                        "fallback_engine": fallback_target,
+                                                        "fallback_name": activated_name,
+                                                        "fallback_model_detail": get_model_detail(config, eng_override=fallback_target),
+                                                        "status_text": activated_status,
+                                                    }),
+                                                    loop,
+                                                )
+                                except asyncio.CancelledError:
+                                    raise
                                 except Exception as fe:
                                     logger.error(f"Failed to activate emergency fallback: {fe}")
+                                finally:
+                                    if fallback_eng is not None:
+                                        try:
+                                            await fallback_eng.stop()
+                                        except Exception:
+                                            pass
                     except asyncio.CancelledError:
                         break
                     except Exception as e:
@@ -1410,41 +1729,65 @@ async def main_async(args):
                         and not fallback_active
                     ):
                         logger.warning(f"⚠️ Primary engine failed during streaming. Failing over to {fallback_target}...")
+                        fallback_eng = None
                         try:
                             fallback_eng = create_engine(config, override_engine=fallback_target)
                             if await fallback_eng.initialize():
-                                if engine:
+                                activated_name = None
+                                activated_status = None
+                                async with engine_lock:
+                                    if (
+                                        not is_switching_engine
+                                        and engine is current_eng
+                                        and not fallback_active
+                                        and not is_paused
+                                        and not shutdown_event.is_set()
+                                    ):
+                                        if engine:
+                                            try:
+                                                await engine.stop()
+                                            except Exception:
+                                                pass
+                                        engine = fallback_eng
+                                        fallback_eng = None  # Ownership transferred.
+                                        wire_engine_callbacks(engine)
+                                        initialized = True
+                                        fallback_active = True
+                                        engine_switch_status = f"⚠️ Emergency offline engine active: {engine.name}"
+                                        activated_name = engine.name
+                                        activated_status = engine_switch_status
+                                if activated_name is not None:
                                     try:
-                                        await engine.stop()
+                                        from .hardware import send_os_notification
+                                        send_os_notification(
+                                            "VoxStream Emergency Failover",
+                                            f"Primary engine failed during streaming. Activated emergency fallback ({activated_name}).",
+                                            tray_icon=getattr(tray_app, "_icon", None) if tray_app else None,
+                                        )
                                     except Exception:
                                         pass
-                                engine = fallback_eng
-                                wire_engine_callbacks(engine)
-                                fallback_active = True
-                                engine_switch_status = f"⚠️ Emergency offline engine active: {engine.name}"
-                                try:
-                                    from .hardware import send_os_notification
-                                    send_os_notification(
-                                        "VoxStream Emergency Failover",
-                                        f"Primary engine failed during streaming. Activated emergency fallback ({engine.name}).",
-                                        tray_icon=getattr(tray_app, "_icon", None) if tray_app else None,
-                                    )
-                                except Exception:
-                                    pass
-                                if web_server:
-                                    asyncio.run_coroutine_threadsafe(
-                                        web_server.broadcast_control({
-                                            "type": "emergency_fallback_activated",
-                                            "primary_engine": config.general.engine,
-                                            "fallback_engine": fallback_target,
-                                            "fallback_name": engine.name,
-                                            "fallback_model_detail": get_model_detail(config, eng_override=fallback_target),
-                                            "status_text": engine_switch_status,
-                                        }),
-                                        loop,
-                                    )
+                                    if web_server:
+                                        asyncio.run_coroutine_threadsafe(
+                                            web_server.broadcast_control({
+                                                "type": "emergency_fallback_activated",
+                                                "primary_engine": config.general.engine,
+                                                "fallback_engine": fallback_target,
+                                                "fallback_name": activated_name,
+                                                "fallback_model_detail": get_model_detail(config, eng_override=fallback_target),
+                                                "status_text": activated_status,
+                                            }),
+                                            loop,
+                                        )
+                        except asyncio.CancelledError:
+                            break
                         except Exception as fe:
                             logger.error(f"Emergency failover error: {fe}")
+                        finally:
+                            if fallback_eng is not None:
+                                try:
+                                    await fallback_eng.stop()
+                                except Exception:
+                                    pass
                 await asyncio.sleep(1.0)
 
     if not is_paused:
@@ -1478,6 +1821,8 @@ async def main_async(args):
             tray_app=tray_app,
             config=config,
             is_restart=is_restart,
+            translator=shared_translator,
+            history=history,
         )
 
     # Wait until shutdown requested

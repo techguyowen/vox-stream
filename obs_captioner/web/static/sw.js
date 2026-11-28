@@ -1,29 +1,17 @@
-const CACHE_NAME = 'voxstream-cache-v18';
+const CACHE_NAME = 'voxstream-cache-v19';
 const PRECACHE_ASSETS = [
   '/display',
-  '/dashboard',
-  '/operator',
-  '/bible',
-  '/manifest.json',
   '/manifest-display.json',
-  '/manifest-dashboard.json',
   '/favicon.ico',
   '/static/favicon.ico',
   '/static/favicon-16x16.png',
   '/static/favicon-32x32.png',
-  '/static/apple-touch-icon.png',
-  '/static/icon.svg',
-  '/static/icon-192.png',
-  '/static/icon-512.png',
   '/static/icon-display.svg',
   '/static/icon-display-192.png',
   '/static/icon-display-512.png',
   '/static/apple-touch-icon-display.png',
-  '/static/dashboard.css',
-  '/static/dashboard.js',
-  '/static/style.css',
-  '/static/overlay.js',
   '/static/display.css',
+  '/static/wake-lock.js',
   '/static/display-state.js',
   '/static/display-i18n.js',
   '/static/display-renderer.js',
@@ -40,14 +28,21 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
       return Promise.allSettled(
-        PRECACHE_ASSETS.map((asset) =>
-          cache.add(asset).catch((err) => {
+        PRECACHE_ASSETS.map((asset) => {
+          const request = /^https?:\/\//.test(asset) ? asset : new Request(asset, { cache: 'no-cache' });
+          return cache.add(request).catch((err) => {
             console.warn(`PWA Precache failed for ${asset}:`, err);
-          })
-        )
+          });
+        })
       );
-    }).then(() => self.skipWaiting())
+    })
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {

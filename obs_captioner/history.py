@@ -4,10 +4,13 @@ import collections
 import datetime
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Deque, List, Optional
+from typing import Any, Deque, List, Optional
+
+_UNSET = object()
 
 
 @dataclass(slots=True)
@@ -17,6 +20,7 @@ class HistoryEntry:
     end_time: float
     text: str
     is_censored: bool = False
+    translated_text: Optional[str] = None
 
     def duration_seconds(self) -> float:
         return max(0.5, self.end_time - self.start_time)
@@ -25,14 +29,36 @@ class HistoryEntry:
 class TranscriptHistory:
     """Manages session transcript history with instant subtitle format exports."""
 
-    def __init__(self, max_entries: int = 5000, persist_path: Optional[str | Path] = None):
+    def __init__(
+        self,
+        max_entries: int = 5000,
+        persist_path: Optional[str | Path] = None,
+        rewrite_debounce_sec: float = 0.5,
+    ):
         self.max_entries = max_entries
         self.entries: collections.deque[HistoryEntry] = collections.deque(maxlen=self.max_entries)
         self._counter = 1
         self.session_start_time = time.time()
         self.persist_path = Path(persist_path) if persist_path else None
+        self._disk_lock = threading.RLock()
+        self._rewrite_timer: Optional[threading.Timer] = None
+        self._rewrite_dirty: bool = False
+        self._rewrite_debounce_sec: float = max(0.0, float(rewrite_debounce_sec))
         if self.persist_path is not None and self.persist_path.exists():
             self._load_from_disk()
+
+    @staticmethod
+    def _serialize_entry(entry: HistoryEntry) -> dict:
+        payload = {
+            "id": entry.id,
+            "start_time": entry.start_time,
+            "end_time": entry.end_time,
+            "text": entry.text,
+            "is_censored": entry.is_censored,
+        }
+        if entry.translated_text is not None:
+            payload["translated_text"] = entry.translated_text
+        return payload
 
     def _load_from_disk(self) -> None:
         """Restore previous entries from the JSONL persistence file."""
@@ -48,12 +74,14 @@ class TranscriptHistory:
                     except Exception:
                         continue
                     try:
+                        raw_tt = data.get("translated_text")
                         entry = HistoryEntry(
                             id=int(data["id"]),
                             start_time=float(data["start_time"]),
                             end_time=float(data["end_time"]),
                             text=str(data["text"]),
                             is_censored=bool(data.get("is_censored", False)),
+                            translated_text=str(raw_tt) if raw_tt is not None else None,
                         )
                     except (KeyError, TypeError, ValueError):
                         continue
@@ -70,67 +98,140 @@ class TranscriptHistory:
         if self.persist_path is None:
             return
         try:
-            if self.persist_path.parent and str(self.persist_path.parent) not in ("", "."):
-                self.persist_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.persist_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps({
-                    "id": entry.id,
-                    "start_time": entry.start_time,
-                    "end_time": entry.end_time,
-                    "text": entry.text,
-                    "is_censored": entry.is_censored,
-                }) + "\n")
+            with self._disk_lock:
+                if self.persist_path.parent and str(self.persist_path.parent) not in ("", "."):
+                    self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.persist_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(self._serialize_entry(entry)) + "\n")
         except Exception:
             pass
 
     def rewrite_disk(self) -> None:
-        """Rewrite the persistence file from current entries (after in-place edits)."""
+        """Atomically rewrite the persistence file from current entries (after in-place edits)."""
+        with self._disk_lock:
+            if self.persist_path is None:
+                self._rewrite_dirty = False
+                return
+            tmp_path: Optional[Path] = None
+            try:
+                if self.persist_path.parent and str(self.persist_path.parent) not in ("", "."):
+                    self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+                entries_snapshot = [self._serialize_entry(entry) for entry in self.entries]
+                tmp_path = self.persist_path.with_name(f"{self.persist_path.name}.tmp")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    for item in entries_snapshot:
+                        f.write(json.dumps(item) + "\n")
+                    f.flush()
+                tmp_path.replace(self.persist_path)
+                self._rewrite_dirty = False
+            except Exception:
+                if tmp_path is not None and tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except Exception:
+                        pass
+
+    def _debounced_rewrite_worker(self) -> None:
+        with self._disk_lock:
+            self._rewrite_timer = None
+            if self._rewrite_dirty:
+                self.rewrite_disk()
+
+    def schedule_rewrite_disk(self, delay: Optional[float] = None) -> None:
+        """Schedule a debounced off-thread atomic disk rewrite after in-place entry edits."""
         if self.persist_path is None:
             return
-        try:
-            if self.persist_path.parent and str(self.persist_path.parent) not in ("", "."):
-                self.persist_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.persist_path, "w", encoding="utf-8") as f:
-                for entry in self.entries:
-                    f.write(json.dumps({
-                        "id": entry.id,
-                        "start_time": entry.start_time,
-                        "end_time": entry.end_time,
-                        "text": entry.text,
-                        "is_censored": entry.is_censored,
-                    }) + "\n")
-        except Exception:
-            pass
+        with self._disk_lock:
+            if self._rewrite_timer is not None:
+                self._rewrite_timer.cancel()
+            self._rewrite_dirty = True
+            wait_s = self._rewrite_debounce_sec if delay is None else max(0.0, float(delay))
+            timer = threading.Timer(wait_s, self._debounced_rewrite_worker)
+            timer.daemon = True
+            self._rewrite_timer = timer
+            timer.start()
 
-    def add_entry(self, text: str, start_time: float, end_time: Optional[float] = None, is_censored: bool = False):
-        """Add a finalized transcript line to history."""
+    def flush_disk(self) -> None:
+        """Cancel any pending rewrite timer and synchronously flush dirty in-place edits."""
+        with self._disk_lock:
+            if self._rewrite_timer is not None:
+                self._rewrite_timer.cancel()
+                self._rewrite_timer = None
+            if self._rewrite_dirty:
+                self.rewrite_disk()
+
+    def close(self) -> None:
+        """Flush any pending debounced disk rewrites on shutdown."""
+        self.flush_disk()
+
+    def update_entry(
+        self,
+        entry: HistoryEntry,
+        *,
+        text: Optional[str] = None,
+        translated_text: Any = _UNSET,
+        end_time: Optional[float] = None,
+        is_censored: Optional[bool] = None,
+        schedule_rewrite: bool = False,
+    ) -> None:
+        """Atomically update multiple HistoryEntry fields under _disk_lock."""
+        with self._disk_lock:
+            if text is not None:
+                entry.text = text
+            if translated_text is not _UNSET:
+                entry.translated_text = translated_text
+            if end_time is not None:
+                entry.end_time = end_time
+            if is_censored is not None:
+                entry.is_censored = is_censored
+            if schedule_rewrite:
+                self.schedule_rewrite_disk()
+
+    def add_entry(
+        self,
+        text: str,
+        start_time: float,
+        end_time: Optional[float] = None,
+        is_censored: bool = False,
+        translated_text: Optional[str] = None,
+    ) -> Optional[HistoryEntry]:
+        """Add a finalized transcript line to history and return the created entry."""
         text = text.strip()
         if not text:
-            return
+            return None
 
         if end_time is None or end_time <= start_time:
             end_time = time.time()
 
-        entry = HistoryEntry(
-            id=self._counter,
-            start_time=start_time,
-            end_time=end_time,
-            text=text,
-            is_censored=is_censored,
-        )
-        self._counter += 1
-        self.entries.append(entry)
-        self._append_to_disk(entry)
+        with self._disk_lock:
+            entry = HistoryEntry(
+                id=self._counter,
+                start_time=start_time,
+                end_time=end_time,
+                text=text,
+                is_censored=is_censored,
+                translated_text=translated_text,
+            )
+            self._counter += 1
+            self.entries.append(entry)
+            self._append_to_disk(entry)
+            return entry
 
     def get_history(self, limit: int = 100, search: str = "") -> List[dict]:
         """Query recent history items with optional search filter."""
         results = []
         search_lower = search.lower().strip()
 
-        for e in reversed(self.entries):
-            if search_lower and search_lower not in e.text.lower():
-                continue
-            
+        with self._disk_lock:
+            entries_snapshot = list(self.entries)
+
+        for e in reversed(entries_snapshot):
+            if search_lower:
+                in_text = search_lower in e.text.lower()
+                in_trans = bool(e.translated_text and search_lower in e.translated_text.lower())
+                if not in_text and not in_trans:
+                    continue
+
             # Format relative time since session start
             rel_sec = int(e.start_time - self.session_start_time)
             rel_time = str(datetime.timedelta(seconds=max(0, rel_sec)))
@@ -140,6 +241,7 @@ class TranscriptHistory:
                 "timestamp": e.start_time,
                 "relative_time": rel_time,
                 "text": e.text,
+                "translated_text": e.translated_text,
                 "is_censored": e.is_censored,
             })
             if len(results) >= limit:
@@ -149,20 +251,27 @@ class TranscriptHistory:
 
     def clear(self):
         """Clear history and reset session time."""
-        self.entries.clear()
-        self._counter = 1
-        self.session_start_time = time.time()
-        if self.persist_path is not None and self.persist_path.exists():
-            try:
-                self.persist_path.unlink()
-            except Exception:
-                pass
+        with self._disk_lock:
+            if self._rewrite_timer is not None:
+                self._rewrite_timer.cancel()
+                self._rewrite_timer = None
+            self._rewrite_dirty = False
+            self.entries.clear()
+            self._counter = 1
+            self.session_start_time = time.time()
+            if self.persist_path is not None and self.persist_path.exists():
+                try:
+                    self.persist_path.unlink()
+                except Exception:
+                    pass
 
     def get_stats(self) -> dict:
         """Calculate live Words Per Minute (WPM), session WPM, total words, and active speaking time."""
         now = time.time()
-        total_words = sum(len(e.text.split()) for e in self.entries)
-        active_speaking_seconds = sum(e.duration_seconds() for e in self.entries)
+        with self._disk_lock:
+            entries = list(self.entries)
+        total_words = sum(len(e.text.split()) for e in entries)
+        active_speaking_seconds = sum(e.duration_seconds() for e in entries)
 
         # 1. Session Average WPM (Total words / total speaking minutes)
         if active_speaking_seconds >= 2.0 and total_words > 0:
@@ -172,7 +281,7 @@ class TranscriptHistory:
 
         # 2. Live / Current Speaking Pace (Last 45-second window)
         recent_window_seconds = 45.0
-        recent_entries = [e for e in self.entries if e.end_time >= (now - recent_window_seconds)]
+        recent_entries = [e for e in entries if e.end_time >= (now - recent_window_seconds)]
         
         current_wpm = 0.0
         if recent_entries:
@@ -206,7 +315,7 @@ class TranscriptHistory:
             "session_wpm": session_wpm,
             "total_words": total_words,
             "active_speaking_seconds": round(active_speaking_seconds, 1),
-            "total_lines": len(self.entries),
+            "total_lines": len(entries),
             "pace_rating": pace_rating,
             "pace_color": pace_color,
         }
@@ -295,8 +404,10 @@ class TranscriptHistory:
             format_style: 'hhmmss' (00:00:00), 'mmss' (00:00), or 'auto'.
         """
         chapters = []
+        with self._disk_lock:
+            entries = list(self.entries)
 
-        if not self.entries:
+        if not entries:
             chapters.append({
                 "seconds": 0.0,
                 "timecode": self._format_timecode(0.0, format_style=format_style),
@@ -305,13 +416,13 @@ class TranscriptHistory:
             return chapters
 
         # Determine timebase anchor
-        if anchor == "first_speech" and self.entries:
-            base_time = self.entries[0].start_time
+        if anchor == "first_speech" and entries:
+            base_time = entries[0].start_time
         else:
             base_time = self.session_start_time
 
         # Total session duration for YouTube minimum checks
-        last_entry_end = max(e.end_time for e in self.entries)
+        last_entry_end = max(e.end_time for e in entries)
         total_duration = max(0.0, last_entry_end - base_time + time_offset_seconds)
 
         # YouTube strictly requires the first chapter at 00:00:00 / 00:00
@@ -370,7 +481,7 @@ class TranscriptHistory:
 
         scripture_seen = set()
 
-        for e in self.entries:
+        for e in entries:
             rel_sec = max(0.0, e.start_time - base_time + time_offset_seconds)
             if rel_sec - last_chapter_time < min_interval_seconds:
                 continue
@@ -583,11 +694,13 @@ class TranscriptHistory:
 
     def export_srt(self) -> str:
         """Export history to SubRip (.srt) subtitle format."""
-        if not self.entries:
+        with self._disk_lock:
+            entries = list(self.entries)
+        if not entries:
             return ""
 
         lines = []
-        for idx, e in enumerate(self.entries, start=1):
+        for idx, e in enumerate(entries, start=1):
             rel_start = e.start_time - self.session_start_time
             rel_end = max(rel_start + 1.0, e.end_time - self.session_start_time)
             
@@ -598,8 +711,10 @@ class TranscriptHistory:
 
     def export_vtt(self) -> str:
         """Export history to WebVTT (.vtt) format."""
+        with self._disk_lock:
+            entries = list(self.entries)
         lines = ["WEBVTT\n"]
-        for idx, e in enumerate(self.entries, start=1):
+        for idx, e in enumerate(entries, start=1):
             rel_start = e.start_time - self.session_start_time
             rel_end = max(rel_start + 1.0, e.end_time - self.session_start_time)
             
@@ -610,8 +725,10 @@ class TranscriptHistory:
 
     def export_txt(self) -> str:
         """Export history to plain text with timestamps."""
+        with self._disk_lock:
+            entries = list(self.entries)
         lines = []
-        for e in self.entries:
+        for e in entries:
             rel_sec = int(e.start_time - self.session_start_time)
             time_str = str(datetime.timedelta(seconds=max(0, rel_sec)))
             lines.append(f"[{time_str}] {e.text}")

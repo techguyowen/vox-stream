@@ -5,6 +5,8 @@ let audioCtx = null;
 let isAudioListening = false;
 let isAudioMuted = false;
 let nextAudioTime = 0;
+let audioPlayChain = Promise.resolve();
+let audioEpoch = 0;
 
 function refreshAudioListenBtnText() {
     if (!audioListenBtn) return;
@@ -101,6 +103,8 @@ function updateAudioButtonVisibility() {
 }
 
 function stopAudioPlayback() {
+    audioEpoch++;
+    audioPlayChain = Promise.resolve();
     isAudioListening = false;
     isAudioMuted = false;
     nextAudioTime = 0;
@@ -115,6 +119,67 @@ function stopAudioPlayback() {
         } catch (e) {}
         audioCtx = null;
     }
+}
+
+function playPcm24kBase64(base64Data) {
+    if (!base64Data || !isAudioListening || isAudioMuted) return;
+    const scheduledEpoch = audioEpoch;
+    const runChunk = async () => {
+        if (scheduledEpoch !== audioEpoch || !isAudioListening || isAudioMuted) return;
+        try {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) return;
+            if (!audioCtx || audioCtx.state === 'closed') {
+                // Hardware-rate context; 24kHz PCM is resampled
+                // natively by createBuffer() below.
+                audioCtx = new AudioContextClass();
+            }
+            if (audioCtx.state === 'suspended') {
+                await audioCtx.resume();
+            }
+            if (scheduledEpoch !== audioEpoch || !isAudioListening || isAudioMuted || !audioCtx || audioCtx.state === 'closed') {
+                return;
+            }
+
+            // Decode base64 to 16-bit linear PCM little-endian,
+            // sample by sample (avoids byteOffset alignment bugs).
+            const decodeB64 = (typeof window !== 'undefined' && typeof window.atob === 'function') ? window.atob : atob;
+            const binaryStr = decodeB64(base64Data);
+            const len = binaryStr.length;
+            const numSamples = Math.floor(len / 2);
+            const float32 = new Float32Array(numSamples);
+            for (let i = 0; i < numSamples; i++) {
+                const low = binaryStr.charCodeAt(i * 2);
+                const high = binaryStr.charCodeAt(i * 2 + 1);
+                let sample = (high << 8) | low;
+                if (sample >= 0x8000) sample -= 0x10000;
+                float32[i] = sample / 32768.0;
+            }
+
+            if (float32.length > 0) {
+                lastAudioActivityAt = Date.now();
+                const audioBuf = audioCtx.createBuffer(1, float32.length, 24000);
+                audioBuf.copyToChannel(float32, 0);
+
+                const source = audioCtx.createBufferSource();
+                source.buffer = audioBuf;
+                source.connect(audioCtx.destination);
+
+                // Schedule gaplessly, re-anchor when drift exceeds 4.0s,
+                // and cap lookahead at 4.5s to prevent unbounded latency.
+                const currentTime = audioCtx.currentTime;
+                let startTime = (nextAudioTime < currentTime || nextAudioTime > currentTime + 4.0)
+                    ? (currentTime + 0.02)
+                    : nextAudioTime;
+                startTime = Math.min(startTime, currentTime + 4.5);
+                source.start(startTime);
+                nextAudioTime = Math.min(startTime + audioBuf.duration, currentTime + 4.5);
+            }
+        } catch (audioErr) {
+            console.error("Audio playback error:", audioErr);
+        }
+    };
+    audioPlayChain = audioPlayChain.then(runChunk, runChunk);
 }
 
 function refreshAudioListenBannerText() {
@@ -140,6 +205,7 @@ function hideAudioListenBanner() {
 }
 
 async function startAudioListening() {
+    const myEpoch = audioEpoch;
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!audioCtx || audioCtx.state === 'closed') {
         // Never force a sampleRate here: WebKit/Safari throws
@@ -149,6 +215,9 @@ async function startAudioListening() {
     }
     if (audioCtx.state === 'suspended') {
         await audioCtx.resume();
+    }
+    if (myEpoch !== audioEpoch || !audioCtx || audioCtx.state === 'closed') {
+        return;
     }
     isAudioListening = true;
     isAudioMuted = false;
@@ -172,19 +241,23 @@ if (audioListenBtn) {
             }
         } else if (!isAudioMuted) {
             // Mute
+            audioEpoch++;
+            audioPlayChain = Promise.resolve();
             isAudioMuted = true;
             audioListenBtn.classList.remove('active');
             audioListenBtn.classList.add('muted');
             refreshAudioListenBtnText();
         } else {
             // Unmute
+            const myEpoch = audioEpoch;
             isAudioMuted = false;
             if (audioCtx && audioCtx.state === 'suspended') {
                 await audioCtx.resume();
             }
-            if (audioCtx) {
-                nextAudioTime = Math.max(audioCtx.currentTime, nextAudioTime);
+            if (myEpoch !== audioEpoch || isAudioMuted || !isAudioListening || !audioCtx || audioCtx.state === 'closed') {
+                return;
             }
+            nextAudioTime = Math.max(audioCtx.currentTime, nextAudioTime);
             audioListenBtn.classList.remove('muted');
             audioListenBtn.classList.add('active');
             refreshAudioListenBtnText();
@@ -284,30 +357,48 @@ if (langSelect) {
         updateAudioButtonVisibility();
         applyUiLanguage(currentLang);
 
+        const basePath = (window.location && window.location.pathname) || '/display';
         const newUrl = currentLang === 'en'
-            ? window.location.pathname
-            : `${window.location.pathname}?lang=${encodeURIComponent(currentLang)}`;
-        window.history.replaceState(null, '', newUrl);
-
-        if (finalSentences.length > 0 && currentLang !== 'en') {
-            const translatedList = await Promise.all(finalSentences.map(async (sentence) => {
-                try {
-                    const res = await fetch(`/api/translate?text=${encodeURIComponent(sentence)}&target=${encodeURIComponent(currentLang)}`);
-                    if (res.ok) {
-                        const data = await res.json();
-                        return data.translated || sentence;
-                    }
-                } catch (err) {}
-                return sentence;
-            }));
-            finalSentences = translatedList;
-            renderCaptions();
+            ? basePath
+            : `${basePath}?lang=${encodeURIComponent(currentLang)}`;
+        if (window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState(null, '', newUrl);
         }
 
+        if (typeof reconnectTimer !== 'undefined' && reconnectTimer !== null) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
         if (ws) {
+            ws.onopen = null;
+            ws.onmessage = null;
             ws.onclose = null;
-            ws.close();
+            ws.onerror = null;
+            try { ws.close(); } catch (err) {}
+            ws = null;
         }
+
+        captionTranslateChain = Promise.resolve();
+        clearInterimLine();
+        finalSentences = [];
+        paragraphStartFlags = [];
+        paragraphStartIndices = new Set();
+        lastFinalUtteranceId = 0;
+        lastHistoryId = 0;
+        lastSeenSeq = 0;
+        hasFullHistoryLoaded = false;
+        historyLoadedLang = newLang;
+        awaitingLangSnapshot = true;
+        forceSyncToken++;
+        forceSyncInFlight = false;
+        pendingReconnectSnapshot = null;
+        renderCaptions();
+
+        if (currentMode !== 'live') {
+            await loadServerHistory(false);
+            if (currentLang !== newLang) return;
+        }
+
         connectWebSocket();
     });
 }
@@ -1120,18 +1211,28 @@ function updateFloatingButtons() {
     }
 }
 
+function applyHeaderCollapsed(collapsed, persist = true) {
+    const isCollapsed = Boolean(collapsed);
+    if (headerBar) {
+        headerBar.classList.toggle('hidden', isCollapsed);
+    }
+    if (persist) {
+        Prefs.set(HEADER_COLLAPSED_PREF_KEY, isCollapsed ? 'true' : 'false');
+    }
+    updateFloatingButtons();
+}
+
+applyHeaderCollapsed(
+    Prefs.getBool(HEADER_COLLAPSED_PREF_KEY, DEFAULT_PREFS.headerCollapsed),
+    false
+);
+
 if (btnToggleHeader && headerBar) {
-    btnToggleHeader.addEventListener('click', () => {
-        headerBar.classList.remove('hidden');
-        updateFloatingButtons();
-    });
+    btnToggleHeader.addEventListener('click', () => applyHeaderCollapsed(false));
 }
 
 if (btnCollapseHeader && headerBar) {
-    btnCollapseHeader.addEventListener('click', () => {
-        headerBar.classList.add('hidden');
-        updateFloatingButtons();
-    });
+    btnCollapseHeader.addEventListener('click', () => applyHeaderCollapsed(true));
 }
 
 if (btnScrollBottom) {
@@ -1186,7 +1287,7 @@ window.addEventListener('keydown', (e) => {
         }
     }
     if (e.key === 'h' || e.key === 'H') {
-        if (headerBar) { headerBar.classList.toggle('hidden'); updateFloatingButtons(); }
+        if (headerBar) applyHeaderCollapsed(!headerBar.classList.contains('hidden'));
     }
     if (e.key === 'c' || e.key === 'C') {
         clearAllCaptions();

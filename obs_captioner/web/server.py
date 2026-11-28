@@ -3,8 +3,12 @@
 import asyncio
 import base64
 import collections
+import hashlib
+import inspect
+import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -44,6 +48,10 @@ from ..bible_engine import BibleEngine, ScriptureLookupResult
 from ..security import (
     SimpleRateLimiter,
     escape_html,
+    extract_bearer_token,
+    get_header_ci,
+    get_query_param,
+    is_loopback_ip,
     require_api_auth,
     sanitize_filename,
     sanitize_text,
@@ -51,6 +59,109 @@ from ..security import (
 )
 
 logger = logging.getLogger("obs_captioner.web")
+
+PUBLIC_CORS_GET_PATHS = frozenset({
+    "/api/status",
+    "/api/public/config",
+    "/api/history",
+    "/api/transcript/history",
+    "/api/transcript/stats",
+    "/api/transcript/export",
+    "/api/languages",
+    "/api/presets",
+    "/api/engine/benchmark",
+    "/api/bible/versions",
+    "/api/bible/lookup",
+    "/api/bible/context",
+    "/api/presentation/status",
+    "/api/display/qr",
+    "/api/qr",
+    "/api/caddy/ca.crt",
+    "/api/ssl/ca.crt",
+    "/api/translate",
+})
+PUBLIC_CORS_POST_PATHS = frozenset({"/api/translate"})
+PUBLIC_STATIC_PWA_EXACT_PATHS = frozenset({
+    "/manifest.json",
+    "/manifest.webmanifest",
+    "/manifest-display.json",
+    "/manifest-dashboard.json",
+    "/sw.js",
+    "/favicon.ico",
+    "/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png",
+})
+
+
+def _is_public_cors_path(path: str, method: str) -> bool:
+    m = (method or "GET").upper()
+    if not path.startswith("/api/"):
+        return path.startswith("/static/") or path in PUBLIC_STATIC_PWA_EXACT_PATHS
+    if m in ("GET", "HEAD"):
+        return path in PUBLIC_CORS_GET_PATHS
+    if m == "POST":
+        return path in PUBLIC_CORS_POST_PATHS
+    if m == "OPTIONS":
+        return path in PUBLIC_CORS_GET_PATHS or path in PUBLIC_CORS_POST_PATHS
+    return False
+
+
+def _strip_port(host_value: str) -> str:
+    h = host_value.strip().lower()
+    if h.startswith("[") and "]" in h:
+        return h[1:h.index("]")]
+    if h.count(":") == 1:
+        host_part, port_part = h.split(":", 1)
+        if port_part.isdigit():
+            return host_part
+    return h
+
+
+def _is_cross_origin_blocked(request: web.Request) -> bool:
+    """Block cross-origin state-changing requests on non-public /api/* routes (CSRF defense)."""
+    if not request.path.startswith("/api/"):
+        return False
+    if request.method.upper() not in ("POST", "PUT", "DELETE", "PATCH"):
+        return False
+    if request.path in PUBLIC_CORS_POST_PATHS:
+        return False
+    origin = get_header_ci(request, "Origin")
+    if origin is None:
+        return False
+    origin_clean = origin.strip()
+    if not origin_clean or origin_clean.lower() == "null":
+        return True
+    parsed_origin = urllib.parse.urlsplit(origin_clean)
+    origin_netloc = (parsed_origin.netloc or "").lower()
+    origin_hostname = (parsed_origin.hostname or "").lower()
+    if not origin_netloc or not origin_hostname:
+        return True
+
+    allowed_hosts = set()
+    req_host = getattr(request, "host", None)
+    if isinstance(req_host, str) and req_host.strip():
+        allowed_hosts.add(req_host.strip().lower())
+    xfh = get_header_ci(request, "X-Forwarded-Host")
+    if xfh:
+        xfh_hop = xfh.split(",")[-1].strip().lower()
+        if xfh_hop:
+            allowed_hosts.add(xfh_hop)
+
+    if origin_netloc in allowed_hosts:
+        return False
+
+    # Allow Caddy-proxied default-port Origin matching X-Forwarded-Host hostname
+    if xfh:
+        xfh_hop = xfh.split(",")[-1].strip().lower()
+        scheme = (parsed_origin.scheme or "").lower()
+        default_port = parsed_origin.port is None or (
+            (scheme == "https" and parsed_origin.port == 443)
+            or (scheme == "http" and parsed_origin.port == 80)
+        )
+        if default_port and origin_hostname == _strip_port(xfh_hop):
+            return False
+
+    return True
 
 
 def is_secret_placeholder(val: Any) -> bool:
@@ -120,6 +231,7 @@ class WebOverlayServer:
         subtitle_recorder: Optional[Any] = None,
         on_trim_memory: Optional[Callable[[], float]] = None,
         engine: Optional[Any] = None,
+        translator: Optional[SubtitleTranslator] = None,
     ):
         self.config = config
         self.history = history or TranscriptHistory()
@@ -137,13 +249,18 @@ class WebOverlayServer:
         self.engine = engine  # Active STT engine ref, set by main.py (enables session telemetry)
         self.scheduler = None  # Set by main.py after scheduler is instantiated
         self._updater_task: Optional[asyncio.Task] = None
-        self.translator = SubtitleTranslator(
-            self.config.translation,
-            api_key_resolver=lambda: (
-                getattr(self.config.gemini_live, "api_key", "")
-                or getattr(self.config.summary, "gemini_api_key", "")
-            ),
-        )
+        if translator is not None:
+            self.translator = translator
+            self._owns_translator = False
+        else:
+            self.translator = SubtitleTranslator(
+                self.config.translation,
+                api_key_resolver=lambda: (
+                    getattr(self.config.gemini_live, "api_key", "")
+                    or getattr(self.config.summary, "gemini_api_key", "")
+                ),
+            )
+            self._owns_translator = True
         self.server_start_time = time.time()
         self.instance_id = str(uuid.uuid4())[:8]
 
@@ -172,18 +289,40 @@ class WebOverlayServer:
         # connected /ws clients so refreshed views aren't blank until the next utterance.
         self._recent_finals: list = []
         self._max_snapshot_lines = 10
-        self._caption_translate_chain: Optional[asyncio.Task] = None
-        self._caption_translate_seq: int = 0
+        self._caption_translate_chains: Dict[str, asyncio.Task] = {}
+        self._caption_translate_seqs: Dict[str, int] = {}
+        self._panic_epoch: int = 0
 
         @web.middleware
         async def cors_middleware(request, handler):
+            if _is_cross_origin_blocked(request):
+                return web.json_response({"error": "Cross-origin request blocked"}, status=403)
+            is_public = _is_public_cors_path(request.path, request.method)
             if request.method == "OPTIONS":
-                response = web.Response()
-            else:
-                response = await handler(request)
-            response.headers["Access-Control-Allow-Origin"] = "*"
-            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key"
+                response = web.Response(status=204)
+                if is_public:
+                    response.headers["Access-Control-Allow-Origin"] = "*"
+                    response.headers["Access-Control-Allow-Methods"] = (
+                        "GET, POST, OPTIONS" if request.path in PUBLIC_CORS_POST_PATHS else "GET, HEAD, OPTIONS"
+                    )
+                    response.headers["Access-Control-Allow-Headers"] = (
+                        "Content-Type, Authorization, X-API-Key"
+                        if request.path in PUBLIC_CORS_POST_PATHS
+                        else "Content-Type"
+                    )
+                return response
+
+            response = await handler(request)
+            if is_public and not getattr(response, "prepared", False) and not isinstance(response, web.WebSocketResponse):
+                response.headers["Access-Control-Allow-Origin"] = "*"
+                response.headers["Access-Control-Allow-Methods"] = (
+                    "GET, POST, OPTIONS" if request.path in PUBLIC_CORS_POST_PATHS else "GET, HEAD, OPTIONS"
+                )
+                response.headers["Access-Control-Allow-Headers"] = (
+                    "Content-Type, Authorization, X-API-Key"
+                    if request.path in PUBLIC_CORS_POST_PATHS
+                    else "Content-Type"
+                )
             if request.method in ("GET", "HEAD") and request.path.startswith("/static/") and "Cache-Control" not in response.headers:
                 response.headers["Cache-Control"] = "no-cache"
             return response
@@ -197,47 +336,154 @@ class WebOverlayServer:
         self.caption_queues: Dict[web.WebSocketResponse, asyncio.Queue] = {}
         self.caption_tasks: Dict[web.WebSocketResponse, asyncio.Task] = {}
         self._snapshot_tasks: Set[asyncio.Task] = set()
-        self._status_cache: Dict[str, Tuple[float, dict]] = {}
+        self._status_cache: collections.OrderedDict[str, Tuple[float, dict]] = collections.OrderedDict()
+        self._status_cache_max_entries: int = 64
         self._status_cache_ttl: float = 2.0
+        self._status_push_task: Optional[asyncio.Task] = None
+        self._status_push_interval: float = 2.0
+        self._last_broadcast_display_status: Optional[dict] = None
         self._last_vu_db: float = -100.0
+        self._display_asset_version_cache: Optional[Tuple[tuple, str]] = None
+        self._display_html_cache: Optional[Tuple[Tuple[int, int, str], str]] = None
 
         self._setup_routes()
 
+    @property
+    def _caption_translate_chain(self) -> Optional[asyncio.Future]:
+        pending = [t for t in self._caption_translate_chains.values() if t and not t.done()]
+        if not pending:
+            return None
+        if len(pending) == 1:
+            return pending[0]
+        return asyncio.gather(*pending, return_exceptions=True)
+
+    @_caption_translate_chain.setter
+    def _caption_translate_chain(self, value: Optional[asyncio.Task]):
+        if value is None:
+            self._caption_translate_chains.clear()
+        else:
+            self._caption_translate_chains["_default"] = value
+
+    async def _translate_with_status(
+        self,
+        text: str,
+        target_lang: str,
+        source_lang: Optional[str] = None,
+        provider_override: Optional[str] = None,
+        per_request_timeout: Optional[float] = None,
+    ) -> Tuple[str, bool]:
+        """Translate text via self.translator while honoring test-monkeypatched translate_to_language."""
+        clean = (text or "").strip()
+        if not clean:
+            return "", False
+        tr = getattr(self, "translator", None)
+        if tr is None:
+            return clean, False
+
+        tr_dict = getattr(tr, "__dict__", {})
+        use_with_status = False
+        if "translate_with_status" in tr_dict:
+            use_with_status = True
+        elif "translate_to_language" in tr_dict:
+            use_with_status = False
+        elif isinstance(tr, SubtitleTranslator):
+            use_with_status = True
+        else:
+            from unittest.mock import NonCallableMock
+            if not isinstance(tr, NonCallableMock) and callable(getattr(tr, "translate_with_status", None)):
+                use_with_status = True
+
+        if use_with_status:
+            status_kwargs: Dict[str, Any] = {
+                "target_lang": target_lang,
+                "source_lang": source_lang or "auto",
+                "provider_override": provider_override,
+            }
+            if per_request_timeout is not None:
+                try:
+                    sig = inspect.signature(tr.translate_with_status)
+                    params = sig.parameters
+                    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    if accepts_var_kw or "per_request_timeout" in params:
+                        status_kwargs["per_request_timeout"] = per_request_timeout
+                except (TypeError, ValueError):
+                    pass
+            res = await tr.translate_with_status(clean, **status_kwargs)
+            if isinstance(res, tuple) and len(res) == 2:
+                out_text, did_tr = res
+                return (out_text if isinstance(out_text, str) and out_text else clean), bool(did_tr)
+            if isinstance(res, str) and res.strip():
+                return res.strip(), res.strip() != clean
+            return clean, False
+
+        fn = getattr(tr, "translate_to_language", None)
+        if not callable(fn):
+            return clean, False
+
+        call_kwargs: Dict[str, Any] = {"target_lang": target_lang}
+        if source_lang is not None or provider_override is not None:
+            try:
+                sig = inspect.signature(fn)
+                params = sig.parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if source_lang is not None and (accepts_var_kw or "source_lang" in params):
+                    call_kwargs["source_lang"] = source_lang
+                if provider_override is not None and (accepts_var_kw or "provider_override" in params):
+                    call_kwargs["provider_override"] = provider_override
+            except (TypeError, ValueError):
+                if provider_override is not None:
+                    call_kwargs["provider_override"] = provider_override
+
+        translated = await fn(clean, **call_kwargs)
+        if not isinstance(translated, str) or not translated.strip():
+            return clean, False
+        t_clean = translated.strip()
+        if t_clean == clean:
+            return clean, False
+        return t_clean, True
+
     def _client_ip(self, request: web.Request) -> str:
-        remote = request.remote or "127.0.0.1"
+        raw_remote = getattr(request, "remote", None)
+        remote = raw_remote if isinstance(raw_remote, str) and raw_remote else "127.0.0.1"
         caddy_cfg = getattr(self.config, "caddy", None)
         caddy_enabled = bool(getattr(caddy_cfg, "enabled", False)) if caddy_cfg else False
-        if (request.remote in ("127.0.0.1", "::1") or request.remote is None) and caddy_enabled:
-            xff = request.headers.get("X-Forwarded-For")
+        if (remote in ("127.0.0.1", "::1") or raw_remote is None) and caddy_enabled:
+            xff = get_header_ci(request, "X-Forwarded-For")
             if xff:
-                hop = xff.split(",")[0].strip()
-                if hop:
-                    return hop
+                hops = [h.strip() for h in xff.split(",") if h.strip()]
+                if hops:
+                    return hops[-1]
         return remote
 
     def _check_auth(self, request: web.Request) -> bool:
-        auth_func = require_api_auth(self.config.api.api_key)
-        return auth_func(request)
+        api_key = getattr(getattr(self.config, "api", None), "api_key", "") or ""
+        return require_api_auth(api_key, allow_loopback_when_unset=True)(request)
 
     def _check_operator_auth(self, request: web.Request) -> bool:
         """Two-tier access: full API key OR limited operator PIN."""
         if self._check_auth(request):
             return True
-        pin = getattr(self.config.api, "operator_pin", "") or ""
+        pin = getattr(getattr(self.config, "api", None), "operator_pin", "") or ""
         if not pin:
             return False
-        supplied = (
-            request.headers.get("X-Operator-Pin")
-            or request.query.get("pin", "")
-            or request.query.get("api_key", "")
-        ) or ""
-        supplied = supplied.strip()
-        if not supplied:
-            return False
-        try:
-            return secrets.compare_digest(supplied.encode("utf-8"), pin.encode("utf-8"))
-        except Exception:
-            return False
+        pin_bytes = pin.encode("utf-8")
+        candidates = (
+            extract_bearer_token(request),
+            get_header_ci(request, "X-Operator-Pin") or "",
+            get_header_ci(request, "X-API-Key") or "",
+            get_query_param(request, "pin"),
+            get_query_param(request, "api_key"),
+        )
+        for raw in candidates:
+            supplied = raw.strip()
+            if not supplied:
+                continue
+            try:
+                if secrets.compare_digest(supplied.encode("utf-8"), pin_bytes):
+                    return True
+            except Exception:
+                pass
+        return False
 
     def _make_filter(self) -> ContentFilter:
         return ContentFilter(self.config.censor, church_mode=getattr(self.config.general, "church_mode", True))
@@ -444,11 +690,40 @@ class WebOverlayServer:
 
     async def _handle_dashboard(self, request: web.Request) -> web.FileResponse:
         dash_file = Path(__file__).parent / "static" / "dashboard.html"
-        return web.FileResponse(dash_file)
+        return web.FileResponse(dash_file, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
-    async def _handle_display(self, request: web.Request) -> web.FileResponse:
+    async def _handle_display(self, request: web.Request) -> web.Response:
         display_file = Path(__file__).parent / "static" / "display.html"
-        return web.FileResponse(display_file, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+        def _render_display_html() -> str:
+            version = self._get_display_asset_version()
+            st = display_file.stat()
+            cache_key = (st.st_mtime_ns, st.st_size, version)
+            cached = self._display_html_cache
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+            raw_html = display_file.read_text(encoding="utf-8")
+            meta_tag = f'<meta name="voxstream-asset-version" content="{escape_html(version)}">'
+            pattern = re.compile(
+                r'<meta\s+name=["\']voxstream-asset-version["\']\s+content=["\'][^"\']*["\']\s*/?>',
+                re.IGNORECASE,
+            )
+            rendered, count = pattern.subn(meta_tag, raw_html, count=1)
+            if count == 0:
+                if "</head>" in rendered:
+                    rendered = rendered.replace("</head>", f"    {meta_tag}\n</head>", 1)
+                else:
+                    rendered = meta_tag + "\n" + rendered
+            self._display_html_cache = (cache_key, rendered)
+            return rendered
+
+        html_text = await asyncio.to_thread(_render_display_html)
+        return web.Response(
+            text=html_text,
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     async def _handle_operator_page(self, request: web.Request) -> web.FileResponse:
         op_file = Path(__file__).parent / "static" / "operator.html"
@@ -474,47 +749,116 @@ class WebOverlayServer:
             "Cache-Control": "no-cache"
         })
 
-    def _get_status_payload(self, request: web.Request) -> dict:
-        now = time.monotonic()
-        host_key = request.host or ""
-        cached = self._status_cache.get(host_key)
-        if cached is not None and (now - cached[0]) < self._status_cache_ttl:
+    def _get_display_asset_version(self) -> str:
+        assets = (
+            "display.html",
+            "display.css",
+            "display-state.js",
+            "display-i18n.js",
+            "display-renderer.js",
+            "wake-lock.js",
+            "display-features.js",
+            "display-settings.js",
+            "display-ws.js",
+            "manifest-display.json",
+            "sw.js",
+        )
+        static_dir = Path(__file__).parent / "static"
+        stats = []
+        for name in assets:
+            path = static_dir / name
+            if path.exists():
+                st = path.stat()
+                stats.append((st.st_mtime_ns, st.st_size))
+            else:
+                stats.append((0, 0))
+        stat_signature = tuple(stats)
+        cached = self._display_asset_version_cache
+        if cached is not None and cached[0] == stat_signature:
             return cached[1]
+        digest_source = hashlib.sha256()
+        for name in assets:
+            path = static_dir / name
+            if path.exists():
+                digest_source.update(name.encode("utf-8"))
+                digest_source.update(path.read_bytes())
+        digest = digest_source.hexdigest()[:12]
+        self._display_asset_version_cache = (stat_signature, digest)
+        return digest
 
+    def _collect_status_probes(self) -> dict:
         from ..hardware import get_ram_usage_mb, get_gpu_info, get_available_gpus, get_local_ip
-        lan_ip = get_local_ip()
-        req_host = (request.host or "").split(":")[0].strip()
-        if lan_ip == "127.0.0.1" and req_host and req_host not in ("127.0.0.1", "localhost", "0.0.0.0"):
-            lan_ip = req_host
-        port = self.config.overlay.port or 8765
-        preferred_gpu = getattr(self.config.general, "preferred_gpu", "auto")
-        status_info = {
-            "engine": self.config.general.engine,
-            "language": self.config.general.language,
-            "audio_device": self.config.audio.device_name_filter,
-            "total_transcript_lines": len(self.history.entries) if self.history else 0,
-            "theme": self.config.overlay.theme_id,
-            "translation_enabled": self.config.translation.enabled,
-            "timestamp": time.time(),
-            "instance_id": self.instance_id,
-            "server_start_time": self.server_start_time,
-            "uptime_seconds": round(time.time() - self.server_start_time, 1),
-            "ram_usage_mb": get_ram_usage_mb(),
-            "gpu": get_gpu_info(preferred_gpu),
-            "preferred_gpu": preferred_gpu,
-            "available_gpus": get_available_gpus(),
-            "lan_ip": lan_ip,
-            "port": port,
-        }
-
-        # Caddy reverse proxy detection
         from ..caddy_manager import is_caddy_running
+
+        preferred_gpu = getattr(self.config.general, "preferred_gpu", "auto")
         caddy_cfg = getattr(self.config, "caddy", None)
         caddy_enabled = getattr(caddy_cfg, "enabled", False) if caddy_cfg else False
         port_http = getattr(caddy_cfg, "port_http", 80) if caddy_cfg else 80
         port_https = getattr(caddy_cfg, "port_https", 443) if caddy_cfg else 443
         caddy_ssl = getattr(caddy_cfg, "ssl", True) if caddy_cfg else True
-        caddy_active = is_caddy_running(port_http, port_https) if caddy_enabled else False
+
+        app_status = {}
+        if self.get_app_status:
+            try:
+                app_status = self.get_app_status() or {}
+            except Exception:
+                logger.warning("get_app_status hook failed", exc_info=True)
+
+        session_stats = None
+        if hasattr(self.engine, "get_session_stats"):
+            try:
+                session_stats = self.engine.get_session_stats()
+            except Exception:
+                session_stats = None
+
+        return {
+            "lan_ip": get_local_ip(),
+            "ram_usage_mb": get_ram_usage_mb(),
+            "gpu": get_gpu_info(preferred_gpu),
+            "preferred_gpu": preferred_gpu,
+            "available_gpus": get_available_gpus(),
+            "display_asset_version": self._get_display_asset_version(),
+            "port_http": port_http,
+            "port_https": port_https,
+            "caddy_ssl": caddy_ssl,
+            "caddy_active": is_caddy_running(port_http, port_https) if caddy_enabled else False,
+            "recording": self.subtitle_recorder.get_status() if self.subtitle_recorder else None,
+            "history_stats": self.history.get_stats() if self.history else None,
+            "total_transcript_lines": len(self.history.entries) if self.history else 0,
+            "app_status": app_status,
+            "session_stats": session_stats,
+        }
+
+    def _assemble_status_payload(self, probes: dict, host_key: str) -> dict:
+        lan_ip = probes["lan_ip"]
+        req_host = _strip_port(host_key) if host_key else ""
+        if lan_ip == "127.0.0.1" and req_host and req_host not in ("127.0.0.1", "localhost", "0.0.0.0"):
+            lan_ip = req_host
+        port = self.config.overlay.port or 8765
+        status_info = {
+            "engine": self.config.general.engine,
+            "language": self.config.general.language,
+            "audio_device": self.config.audio.device_name_filter,
+            "total_transcript_lines": probes["total_transcript_lines"],
+            "theme": self.config.overlay.theme_id,
+            "translation_enabled": self.config.translation.enabled,
+            "timestamp": time.time(),
+            "instance_id": self.instance_id,
+            "display_asset_version": probes["display_asset_version"],
+            "server_start_time": self.server_start_time,
+            "uptime_seconds": round(time.time() - self.server_start_time, 1),
+            "ram_usage_mb": probes["ram_usage_mb"],
+            "gpu": probes["gpu"],
+            "preferred_gpu": probes["preferred_gpu"],
+            "available_gpus": probes["available_gpus"],
+            "lan_ip": lan_ip,
+            "port": port,
+        }
+
+        port_http = probes["port_http"]
+        port_https = probes["port_https"]
+        caddy_ssl = probes["caddy_ssl"]
+        caddy_active = probes["caddy_active"]
 
         if caddy_active:
             p_http_str = "" if port_http == 80 else f":{port_http}"
@@ -536,24 +880,18 @@ class WebOverlayServer:
         status_info["caddy_active"] = caddy_active
         status_info["caddy_ssl"] = caddy_ssl
 
-        if self.subtitle_recorder:
-            status_info["recording"] = self.subtitle_recorder.get_status()
-        if self.history:
-            status_info.update(self.history.get_stats())
-        if self.get_app_status:
-            try:
-                status_info.update(self.get_app_status())
-            except Exception:
-                logger.warning("get_app_status hook failed", exc_info=True)
-        if hasattr(self.engine, "get_session_stats"):
-            try:
-                s_stats = self.engine.get_session_stats()
-                status_info["gemini_session_uptime"] = s_stats.get("uptime_seconds")
-                status_info["gemini_rotations"] = s_stats.get("rotations")
-                if isinstance(s_stats, dict) and "token_usage" in s_stats:
-                    status_info["token_usage"] = s_stats["token_usage"]
-            except Exception:
-                pass
+        if probes["recording"] is not None:
+            status_info["recording"] = probes["recording"]
+        if probes["history_stats"]:
+            status_info.update(probes["history_stats"])
+        if probes["app_status"]:
+            status_info.update(probes["app_status"])
+        s_stats = probes["session_stats"]
+        if isinstance(s_stats, dict):
+            status_info["gemini_session_uptime"] = s_stats.get("uptime_seconds")
+            status_info["gemini_rotations"] = s_stats.get("rotations")
+            if "token_usage" in s_stats:
+                status_info["token_usage"] = s_stats["token_usage"]
         offline_engines = ("vosk", "local_whisper", "moonshine", "sherpa", "parakeet", "sensevoice")
         if self.config.general.engine in offline_engines:
             status_info["token_usage"] = {
@@ -569,17 +907,108 @@ class WebOverlayServer:
             }
         status_info["status"] = "online"
         status_info["model"] = status_info.get("model_detail") or status_info.get("engine")
-        # Never report "running" unless the app-status hook confirmed it
         status_info.setdefault("is_running", False)
-        self._status_cache[host_key] = (now, status_info)
         return status_info
+
+    def _store_status_cache(self, host_key: str, now: float, status_info: dict) -> None:
+        expired = [k for k, (ts, _) in self._status_cache.items() if (now - ts) >= self._status_cache_ttl]
+        for k in expired:
+            self._status_cache.pop(k, None)
+        if host_key in self._status_cache:
+            self._status_cache.move_to_end(host_key)
+        self._status_cache[host_key] = (now, status_info)
+        while len(self._status_cache) > self._status_cache_max_entries:
+            self._status_cache.popitem(last=False)
+
+    @staticmethod
+    def _extract_host_key(request: Optional[web.Request]) -> str:
+        raw_host = getattr(request, "host", None) if request is not None else None
+        return raw_host[:255] if isinstance(raw_host, str) else ""
+
+    def _get_status_payload(self, request: Optional[web.Request] = None) -> dict:
+        now = time.monotonic()
+        host_key = self._extract_host_key(request)
+        cached = self._status_cache.get(host_key)
+        if cached is not None and (now - cached[0]) < self._status_cache_ttl:
+            self._status_cache.move_to_end(host_key)
+            return cached[1]
+        probes = self._collect_status_probes()
+        status_info = self._assemble_status_payload(probes, host_key)
+        self._store_status_cache(host_key, now, status_info)
+        return status_info
+
+    async def _get_status_payload_async(
+        self, request: Optional[web.Request] = None, force_refresh: bool = False
+    ) -> dict:
+        now = time.monotonic()
+        host_key = self._extract_host_key(request)
+        if not force_refresh:
+            cached = self._status_cache.get(host_key)
+            if cached is not None and (now - cached[0]) < self._status_cache_ttl:
+                self._status_cache.move_to_end(host_key)
+                return cached[1]
+        probes = await asyncio.to_thread(self._collect_status_probes)
+        status_info = self._assemble_status_payload(probes, host_key)
+        self._store_status_cache(host_key, now, status_info)
+        return status_info
+
+    def _extract_display_status(self, status_info: dict) -> dict:
+        engine = status_info.get("engine") or getattr(self.config.general, "engine", "vosk")
+        engine_name = status_info.get("engine_name") or engine
+        model_detail = status_info.get("model_detail") or status_info.get("model") or engine_name or engine
+        return {
+            "engine": engine,
+            "engine_name": engine_name,
+            "model_detail": model_detail,
+            "is_running": bool(status_info.get("is_running", False)),
+            "is_switching_engine": bool(status_info.get("is_switching_engine", False)),
+            "engine_switch_status": status_info.get("engine_switch_status", "") or "",
+            "instance_id": status_info.get("instance_id", self.instance_id),
+            "display_asset_version": status_info.get("display_asset_version", ""),
+            "display_url": status_info.get("display_url", ""),
+        }
+
+    async def broadcast_display_status_if_changed(self, force_refresh: bool = False) -> None:
+        display_sockets = [
+            ws for ws in list(self.caption_sockets.keys())
+            if self.socket_roles.get(ws) == "display"
+        ]
+        if not display_sockets:
+            return
+        status_info = await self._get_status_payload_async(None, force_refresh=force_refresh)
+        display_status = self._extract_display_status(status_info)
+        if display_status != self._last_broadcast_display_status:
+            self._last_broadcast_display_status = dict(display_status)
+            msg_str = json.dumps({"type": "status", **display_status})
+            for ws in display_sockets:
+                if ws in self.caption_sockets and self.socket_roles.get(ws) == "display":
+                    self._enqueue_caption(ws, is_final=False, msg_str=msg_str)
+
+    async def _status_push_loop(self, stop_when_no_display: bool = False) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self._status_push_interval)
+                has_display = any(
+                    self.socket_roles.get(ws) == "display"
+                    for ws in list(self.caption_sockets.keys())
+                )
+                if not has_display:
+                    if stop_when_no_display and self.runner is None:
+                        break
+                    continue
+                try:
+                    await self.broadcast_display_status_if_changed(force_refresh=True)
+                except Exception:
+                    logger.debug("Status push iteration failed", exc_info=True)
+        except asyncio.CancelledError:
+            pass
 
     async def _handle_get_status(self, request: web.Request) -> web.Response:
         client_ip = self._client_ip(request)
         if not self.rate_limiter.is_allowed(client_ip):
             return web.json_response({"error": "Rate limit exceeded"}, status=429)
 
-        status_info = self._get_status_payload(request)
+        status_info = await self._get_status_payload_async(request)
         return web.json_response(status_info)
 
     async def _handle_get_network_info(self, request: web.Request) -> web.Response:
@@ -627,24 +1056,72 @@ class WebOverlayServer:
             "operator_url": operator_url,
         })
 
+    @staticmethod
+    def _is_allowed_qr_host(host: str, detected_local_ip: str, req_host: str) -> bool:
+        h = (host or "").strip().lower()
+        if not h or any(c.isspace() or c in ("/", "\\", "?", "#", "@") or ord(c) < 32 for c in h):
+            return False
+        ip_cand = h[1:-1] if (h.startswith("[") and h.endswith("]")) else h
+        try:
+            addr = ipaddress.ip_address(ip_cand)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            return (
+                addr.is_private
+                or addr.is_loopback
+                or addr.is_link_local
+                or ip_cand == (detected_local_ip or "").strip().lower()
+                or ip_cand == (req_host or "").strip().lower()
+            )
+        except ValueError:
+            pass
+        if not re.fullmatch(r"[a-z0-9.-]+", h):
+            return False
+        if h == "localhost" or h.endswith(".local"):
+            return True
+        if detected_local_ip and h == detected_local_ip.strip().lower():
+            return True
+        if req_host and h == req_host.strip().lower() and (
+            req_host.strip().lower() in ("localhost", "127.0.0.1", "::1")
+            or req_host.strip().lower().endswith(".local")
+        ):
+            return True
+        return False
+
     async def _handle_get_display_qr(self, request: web.Request) -> web.Response:
         """Return scalable vector SVG QR code for the Stage Confidence Monitor / Reader Display or Dashboard."""
         from ..hardware import get_local_ip
         from ..caddy_manager import is_caddy_running
         from ..qr_generator import generate_qr_svg
-        lan_ip = sanitize_text(request.query.get("host", "")).strip() or sanitize_text(request.query.get("ip", "")).strip()
-        if not lan_ip:
-            lan_ip = get_local_ip()
-            req_host = (request.host or "").split(":")[0].strip()
+
+        detected_local_ip = await asyncio.to_thread(get_local_ip)
+        raw_req_host = getattr(request, "host", None) or ""
+        req_host = _strip_port(raw_req_host) if isinstance(raw_req_host, str) else ""
+        req_port = None
+        if isinstance(raw_req_host, str) and ":" in raw_req_host:
+            tail = raw_req_host.rsplit(":", 1)[-1].strip()
+            if tail.isdigit():
+                req_port = int(tail)
+
+        host_override = (
+            request.query.get("host", "").strip()
+            or request.query.get("ip", "").strip()
+        )
+        if host_override:
+            if not self._is_allowed_qr_host(host_override, detected_local_ip, req_host):
+                return web.json_response({"error": "Invalid host parameter"}, status=400)
+            lan_ip = host_override
+        else:
+            lan_ip = detected_local_ip
             if lan_ip == "127.0.0.1" and req_host and req_host not in ("127.0.0.1", "localhost", "0.0.0.0"):
                 lan_ip = req_host
-        port = self.config.overlay.port or 8765
 
+        port = self.config.overlay.port or 8765
         caddy_cfg = getattr(self.config, "caddy", None)
         port_http = getattr(caddy_cfg, "port_http", 80) if caddy_cfg else 80
         port_https = getattr(caddy_cfg, "port_https", 443) if caddy_cfg else 443
         caddy_ssl = getattr(caddy_cfg, "ssl", True) if caddy_cfg else True
-        caddy_active = is_caddy_running(port_http, port_https)
+        caddy_active = await asyncio.to_thread(is_caddy_running, port_http, port_https)
 
         want_ssl = request.query.get("ssl", "").strip().lower() in ("1", "true", "yes")
 
@@ -661,7 +1138,28 @@ class WebOverlayServer:
         custom_url = request.query.get("url", "").strip()
         qr_type = request.query.get("type", "").strip().lower()
         if custom_url:
-            target_url = custom_url
+            if any(c.isspace() or ord(c) < 32 for c in custom_url):
+                return web.json_response({"error": "Invalid url parameter"}, status=400)
+            if custom_url.startswith("/"):
+                if custom_url.startswith("//") or "\\" in custom_url or "@" in custom_url:
+                    return web.json_response({"error": "Invalid url parameter"}, status=400)
+                target_url = f"{base_url}{custom_url}"
+            else:
+                parsed = urllib.parse.urlsplit(custom_url)
+                if (
+                    parsed.scheme.lower() not in ("http", "https")
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or not parsed.hostname
+                    or not self._is_allowed_qr_host(parsed.hostname, detected_local_ip, req_host)
+                ):
+                    return web.json_response({"error": "Invalid url parameter"}, status=400)
+                allowed_ports = {80, 443, port, port_http, port_https}
+                if req_port is not None:
+                    allowed_ports.add(req_port)
+                if parsed.port is not None and parsed.port not in allowed_ports:
+                    return web.json_response({"error": "Invalid url parameter"}, status=400)
+                target_url = custom_url
         elif qr_type == "dashboard":
             target_url = f"{base_url}/dashboard"
         elif qr_type == "overlay":
@@ -821,6 +1319,8 @@ class WebOverlayServer:
 
     async def _handle_reset_token_usage(self, request: web.Request) -> web.Response:
         """Reset the active engine's session token/cost counters."""
+        if not self._check_auth(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
         if hasattr(self.engine, "reset_token_usage"):
             try:
                 self.engine.reset_token_usage()
@@ -849,7 +1349,7 @@ class WebOverlayServer:
             for f in fields:
                 if data.get(section, {}).get(f):
                     data[section][f] = self.SECRET_SENTINEL
-                    if f in ("api_key", "gemini_api_key", "oauth_token"):
+                    if section != "api" and f in ("api_key", "gemini_api_key", "oauth_token"):
                         raw_val = str(self.config.__dict__.get(section, {}).__dict__.get(f, "") if hasattr(self.config, section) and hasattr(getattr(self.config, section), f) else getattr(getattr(self.config, section, None), f, "") or "")
                         if len(raw_val) >= 12:
                             data[section][f"{f}_preview"] = f"{raw_val[:4]}...{raw_val[-4:]}"
@@ -939,7 +1439,9 @@ class WebOverlayServer:
             if self.on_config_updated:
                 self.on_config_updated(self.config)
 
+            self._status_cache.clear()
             await self.broadcast_control({"type": "config_updated", "config": self.get_masked_config_dict()})
+            await self.broadcast_display_status_if_changed(force_refresh=True)
             return web.json_response({"status": "success", "message": "Configuration updated and saved."})
         except Exception as e:
             logger.error(f"Error saving config via API: {e}")
@@ -978,7 +1480,9 @@ class WebOverlayServer:
             if self.on_config_updated:
                 self.on_config_updated(self.config)
 
+            self._status_cache.clear()
             await self.broadcast_control({"type": "config_updated", "config": self.get_masked_config_dict()})
+            await self.broadcast_display_status_if_changed(force_refresh=True)
 
             # Find applied preset info
             applied_preset = None
@@ -1093,19 +1597,23 @@ class WebOverlayServer:
                 self.on_start_requested()
             new_state = True
             msg = "Captioner started."
+        self._status_cache.clear()
+        await self.broadcast_display_status_if_changed(force_refresh=True)
         return web.json_response({"status": "success", "is_running": new_state, "message": msg})
 
     async def _handle_control_panic(self, request: web.Request) -> web.Response:
         if not self._check_operator_auth(request):
             return web.json_response({"error": "Unauthorized"}, status=401)
         self._recent_finals.clear()
+        self._panic_epoch += 1
+        for task in list(self._caption_translate_chains.values()):
+            if task and not task.done():
+                task.cancel()
+        self._caption_translate_chains.clear()
         panic_payload = {"text": "", "is_final": True, "is_censored": True, "panic": True, "timestamp": time.time()}
-        msg = json.dumps(panic_payload)
+        msg_str = json.dumps(panic_payload)
         for ws in list(self.caption_sockets.keys()):
-            try:
-                await ws.send_str(msg)
-            except Exception:
-                pass
+            self._enqueue_caption(ws, is_final=True, msg_str=msg_str, clear_interims=True)
         if self.obs_client and self.config.obs.update_text_source and self.config.obs.text_source_name:
             try:
                 await self.obs_client.update_text_source(self.config.obs.text_source_name, "")
@@ -1115,6 +1623,20 @@ class WebOverlayServer:
         return web.json_response({"status": "success", "message": "Panic button triggered: live captions cleared."})
 
     async def _handle_get_chapters(self, request: web.Request) -> web.Response:
+        client_ip = self._client_ip(request)
+        if not self.rate_limiter.is_allowed(client_ip):
+            return web.json_response({"error": "Rate limit exceeded"}, status=429)
+
+        engine = sanitize_text(request.query.get("engine", "") or request.query.get("provider", "")).strip().lower()
+        needs_ai = (engine not in ("", "heuristic", "offline", "local")) or (
+            engine == ""
+            and hasattr(self, "summary_engine")
+            and self.summary_engine
+            and bool(self.summary_engine.get_api_key())
+        )
+        if needs_ai and not self._check_auth(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
         try:
             raw_interval = float(request.query.get("min_interval", 45.0))
             if re.search(r"nan|inf", str(raw_interval).lower()):
@@ -1141,7 +1663,6 @@ class WebOverlayServer:
         if format_style not in ("hhmmss", "mmss", "auto"):
             format_style = "hhmmss"
 
-        engine = sanitize_text(request.query.get("engine", "") or request.query.get("provider", "")).strip().lower()
         model = sanitize_text(request.query.get("model", "")).strip() or None
 
         if engine in ("gemini", "ai"):
@@ -1332,9 +1853,9 @@ class WebOverlayServer:
         text = text[:1000]
         if not text:
             return web.json_response({"original": "", "translated": "", "target": target})
-        if provider == "gemini" and getattr(self.config.api, "api_key", "") and not self._check_auth(request):
-            provider = None
-        translated = await self.translator.translate_to_language(
+        if not self._check_auth(request):
+            provider = "google_free"
+        translated, _ = await self._translate_with_status(
             text, target_lang=target, source_lang=source, provider_override=provider
         )
         return web.json_response({
@@ -1370,6 +1891,8 @@ class WebOverlayServer:
             return web.json_response({"error": "Unauthorized"}, status=401)
         if self.on_start_requested:
             self.on_start_requested()
+        self._status_cache.clear()
+        await self.broadcast_display_status_if_changed(force_refresh=True)
         return web.json_response({"status": "success", "message": "Captioner started."})
 
     async def _handle_control_stop(self, request: web.Request) -> web.Response:
@@ -1377,6 +1900,8 @@ class WebOverlayServer:
             return web.json_response({"error": "Unauthorized"}, status=401)
         if self.on_stop_requested:
             self.on_stop_requested()
+        self._status_cache.clear()
+        await self.broadcast_display_status_if_changed(force_refresh=True)
         return web.json_response({"status": "success", "message": "Captioner stopped."})
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -1584,6 +2109,8 @@ class WebOverlayServer:
         if self.obs_client:
             projector_ok = await self.obs_client.open_projector(mix_type=mix_type, monitor_index=mon_idx)
 
+        self._status_cache.clear()
+        await self.broadcast_display_status_if_changed(force_refresh=True)
         return web.json_response({
             "status": "success",
             "action": "reopen_screen",
@@ -1714,26 +2241,74 @@ class WebOverlayServer:
         except ValueError:
             limit = 100
         entries = self.history.get_history(limit=limit, search=search)
-        since_param = request.query.get("since")
-        if since_param is not None:
+
+        since_id_param = request.query.get("since_id")
+        if since_id_param is not None:
             try:
-                since_val = float(since_param)
-                entries = [e for e in entries if e.get("id", 0) > since_val or e.get("timestamp", 0) > since_val]
+                since_id_val = int(since_id_param)
+                entries = [e for e in entries if e.get("id", 0) > since_id_val]
             except ValueError:
                 pass
+
+        since_ts_param = request.query.get("since_ts")
+        if since_ts_param is not None:
+            try:
+                since_ts_val = float(since_ts_param)
+                if math.isfinite(since_ts_val):
+                    entries = [e for e in entries if e.get("timestamp", 0) > since_ts_val]
+            except ValueError:
+                pass
+
+        if since_id_param is None and since_ts_param is None:
+            since_param = request.query.get("since")
+            if since_param is not None:
+                try:
+                    since_val = float(since_param)
+                    if math.isfinite(since_val):
+                        if since_val >= 1_000_000_000:
+                            entries = [e for e in entries if e.get("timestamp", 0) > since_val]
+                        else:
+                            entries = [e for e in entries if e.get("id", 0) > since_val]
+                except ValueError:
+                    pass
+
         lang = sanitize_text(request.query.get("lang", "")).strip().lower()
-        if lang and lang not in ("en", "original", "none", "") and self.translator:
+        if lang and lang not in ("en", "original", "none", ""):
+            target_cfg_lang = getattr(getattr(self.config, "translation", None), "target_language", "")
+            batch_timeout = max(15.0, min(60.0, len(entries) * 0.5))
+
             async def _translate_entry(entry: dict) -> dict:
                 src = entry.get("text", "")
                 if not src:
-                    return entry
-                try:
-                    t = await self.translator.translate_to_language(src, target_lang=lang)
-                    return {**entry, "text": t or src, "original_text": src}
-                except Exception:
-                    return entry
+                    return {**{k: v for k, v in entry.items() if k != "original_text"}, "translated": False}
+                if lang == target_cfg_lang and entry.get("translated_text"):
+                    return {
+                        **entry,
+                        "text": entry["translated_text"],
+                        "original_text": src,
+                        "translated": True,
+                    }
+                if getattr(self, "translator", None):
+                    try:
+                        t_text, did_tr = await asyncio.wait_for(
+                            self._translate_with_status(
+                                src,
+                                target_lang=lang,
+                                per_request_timeout=5.0,
+                            ),
+                            timeout=batch_timeout,
+                        )
+                        if did_tr and t_text:
+                            return {**entry, "text": t_text, "original_text": src, "translated": True}
+                    except Exception:
+                        pass
+                return {**{k: v for k, v in entry.items() if k != "original_text"}, "translated": False}
+
             results = await asyncio.gather(*[_translate_entry(e) for e in entries], return_exceptions=True)
-            entries = [r if isinstance(r, dict) else e for r, e in zip(results, entries)]
+            entries = [
+                r if isinstance(r, dict) else {**{k: v for k, v in e.items() if k != "original_text"}, "translated": False}
+                for r, e in zip(results, entries)
+            ]
         return web.json_response({"history": entries})
 
     async def _handle_clear_history(self, request: web.Request) -> web.Response:
@@ -2347,7 +2922,8 @@ class WebOverlayServer:
         try:
             res = ws.close()
             if asyncio.iscoroutine(res):
-                asyncio.create_task(res)
+                close_task = asyncio.create_task(res)
+                close_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
         except Exception:
             pass
 
@@ -2367,11 +2943,17 @@ class WebOverlayServer:
         finally:
             self._close_caption_client(ws)
 
-    def _enqueue_caption(self, ws: web.WebSocketResponse, is_final: bool, msg_str: str):
+    def _enqueue_caption(
+        self,
+        ws: web.WebSocketResponse,
+        is_final: bool,
+        msg_str: str,
+        clear_interims: bool = False,
+    ):
         if ws not in self.caption_sockets:
             return
         queue = self._ensure_caption_queue(ws)
-        if queue.full():
+        if clear_interims or queue.full():
             items = []
             while not queue.empty():
                 try:
@@ -2401,13 +2983,14 @@ class WebOverlayServer:
     async def _handle_caption_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
-        lang = sanitize_text(request.query.get("lang", "en")).lower().strip() or "en"
-        role = sanitize_text(request.query.get("role") or request.query.get("type") or "").lower().strip()
-        referer = request.headers.get("Referer", "").lower()
+        lang = sanitize_text(get_query_param(request, "lang") or "en").lower().strip() or "en"
+        role = sanitize_text(get_query_param(request, "role") or get_query_param(request, "type") or "").lower().strip()
+        referer = (get_header_ci(request, "Referer") or "").lower()
         if not role:
-            if "/ws/bible" in request.path or "/bible" in referer:
+            req_path = getattr(request, "path", "") or ""
+            if "/ws/bible" in req_path or "/bible" in referer:
                 role = "bible"
-            elif "/ws/stage" in request.path or "/display" in referer or "/stage" in referer:
+            elif "/ws/stage" in req_path or "/display" in referer or "/stage" in referer:
                 role = "display"
             else:
                 role = "caption"
@@ -2415,48 +2998,133 @@ class WebOverlayServer:
         self.caption_sockets[ws] = lang
         self.socket_roles[ws] = role
         self._ensure_caption_queue(ws)
+        if role == "display" and (self._status_push_task is None or self._status_push_task.done()):
+            self._status_push_task = asyncio.create_task(self._status_push_loop(stop_when_no_display=True))
         try:
             try:
+                status_info = await self._get_status_payload_async(request)
+                display_status = self._extract_display_status(status_info)
+                if self._last_broadcast_display_status is None:
+                    self._last_broadcast_display_status = dict(display_status)
+
                 snapshot_lines = list(self._recent_finals)
                 if not snapshot_lines and self.history:
                     entries = self.history.get_history(limit=10)
                     for e in reversed(entries):
                         txt = e.get("text", "").strip()
                         if txt:
-                            snapshot_lines.append({"text": txt, "is_final": True, "timestamp": e.get("timestamp", 0)})
+                            line_obj = {
+                                "text": txt,
+                                "is_final": True,
+                                "timestamp": e.get("timestamp", 0),
+                                "history_id": e.get("id", 0),
+                            }
+                            if e.get("translated_text") is not None:
+                                line_obj["translated_text"] = e["translated_text"]
+                            snapshot_lines.append(line_obj)
 
                 if lang in ("en", "original", "none", ""):
-                    self._enqueue_caption(ws, is_final=True, msg_str=json.dumps({"type": "snapshot", "lines": snapshot_lines}))
+                    self._enqueue_caption(
+                        ws,
+                        is_final=True,
+                        msg_str=json.dumps({
+                            "type": "snapshot",
+                            "lines": snapshot_lines,
+                            "translated": False,
+                            "status": display_status,
+                        }),
+                    )
+                elif not snapshot_lines or not getattr(self, "translator", None):
+                    self._enqueue_caption(
+                        ws,
+                        is_final=True,
+                        msg_str=json.dumps({
+                            "type": "snapshot",
+                            "lines": snapshot_lines,
+                            "translated": False,
+                            "status": display_status,
+                        }),
+                    )
                 else:
-                    self._enqueue_caption(ws, is_final=True, msg_str=json.dumps({"type": "snapshot", "lines": snapshot_lines}))
-                    if snapshot_lines and hasattr(self, "translator") and self.translator:
-                        async def _translate_snapshot():
-                            try:
-                                async def _tr_line(line: dict) -> dict:
-                                    t = line.get("text", "")
-                                    if not t:
-                                        return line
-                                    target_cfg_lang = getattr(getattr(self.config, "translation", None), "target_language", "")
-                                    if lang == target_cfg_lang and line.get("translated_text"):
-                                        return {**line, "text": line["translated_text"]}
-                                    try:
-                                        t_text = await self.translator.translate_to_language(t, target_lang=lang)
-                                        return {**line, "text": t_text}
-                                    except Exception:
-                                        return line
+                    async def _translate_snapshot():
+                        try:
+                            target_cfg_lang = getattr(getattr(self.config, "translation", None), "target_language", "")
 
-                                results = await asyncio.gather(*[_tr_line(l) for l in snapshot_lines], return_exceptions=True)
-                                translated_lines = [
-                                    r if isinstance(r, dict) else l
-                                    for l, r in zip(snapshot_lines, results)
+                            async def _tr_line(line: dict) -> Tuple[dict, bool]:
+                                t = (line.get("text") or "").strip()
+                                if not t:
+                                    return {**{k: v for k, v in line.items() if k != "original_text"}, "translated": False}, False
+                                if lang == target_cfg_lang and line.get("translated_text"):
+                                    return {
+                                        **line,
+                                        "text": line["translated_text"],
+                                        "original_text": t,
+                                        "translated": True,
+                                    }, True
+                                try:
+                                    t_text, did_tr = await asyncio.wait_for(
+                                        self._translate_with_status(t, target_lang=lang),
+                                        timeout=5.0,
+                                    )
+                                    if did_tr and t_text:
+                                        return {
+                                            **line,
+                                            "text": t_text,
+                                            "original_text": t,
+                                            "translated": True,
+                                        }, True
+                                except Exception:
+                                    pass
+                                fallback_line = {k: v for k, v in line.items() if k != "original_text"}
+                                fallback_line["translated"] = False
+                                return fallback_line, False
+
+                            results = await asyncio.gather(*[_tr_line(l) for l in snapshot_lines], return_exceptions=True)
+                            translated_lines = []
+                            any_translated = False
+                            for orig_line, res in zip(snapshot_lines, results):
+                                if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], dict):
+                                    translated_lines.append(res[0])
+                                    if res[1]:
+                                        any_translated = True
+                                else:
+                                    fallback_line = {k: v for k, v in orig_line.items() if k != "original_text"}
+                                    fallback_line["translated"] = False
+                                    translated_lines.append(fallback_line)
+
+                            if ws in self.caption_sockets:
+                                self._enqueue_caption(
+                                    ws,
+                                    is_final=True,
+                                    msg_str=json.dumps({
+                                        "type": "snapshot",
+                                        "lines": translated_lines,
+                                        "translated": any_translated,
+                                        "status": display_status,
+                                    }),
+                                )
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception:
+                            if ws in self.caption_sockets:
+                                fallback_lines = [
+                                    {**{k: v for k, v in l.items() if k != "original_text"}, "translated": False}
+                                    for l in snapshot_lines
                                 ]
-                                self._enqueue_caption(ws, is_final=True, msg_str=json.dumps({"type": "snapshot", "lines": translated_lines}))
-                            except Exception:
-                                pass
+                                self._enqueue_caption(
+                                    ws,
+                                    is_final=True,
+                                    msg_str=json.dumps({
+                                        "type": "snapshot",
+                                        "lines": fallback_lines,
+                                        "translated": False,
+                                        "status": display_status,
+                                    }),
+                                )
 
-                        task = asyncio.create_task(_translate_snapshot())
-                        self._snapshot_tasks.add(task)
-                        task.add_done_callback(self._snapshot_tasks.discard)
+                    task = asyncio.create_task(_translate_snapshot())
+                    self._snapshot_tasks.add(task)
+                    task.add_done_callback(self._snapshot_tasks.discard)
             except Exception:
                 pass
             authorized = self._check_auth(request)
@@ -2473,9 +3141,9 @@ class WebOverlayServer:
         return ws
 
     async def _handle_control_ws(self, request: web.Request) -> web.WebSocketResponse:
-        # Control actions (start/stop/restart/shutdown) require the same auth
-        # as their HTTP counterparts (?api_key= works for WebSocket URLs).
-        authorized = self._check_auth(request)
+        is_admin = self._check_auth(request)
+        if not (is_admin or self._check_operator_auth(request)):
+            return web.json_response({"error": "Unauthorized"}, status=401)
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
         self.control_sockets.add(ws)
@@ -2490,17 +3158,24 @@ class WebOverlayServer:
                     try:
                         cmd = json.loads(msg.data)
                         action = cmd.get("action")
-                        if action and not authorized:
-                            await ws.send_str(json.dumps({"type": "error", "message": "Unauthorized"}))
-                            continue
-                        if action == "start" and self.on_start_requested:
-                            self.on_start_requested()
-                        elif action == "stop" and self.on_stop_requested:
-                            self.on_stop_requested()
-                        elif action == "restart" and self.on_restart_requested:
-                            self.on_restart_requested()
-                        elif action == "shutdown" and self.on_shutdown_requested:
-                            self.on_shutdown_requested()
+                        if action == "start":
+                            if self.on_start_requested:
+                                self.on_start_requested()
+                            self._status_cache.clear()
+                            await self.broadcast_display_status_if_changed(force_refresh=True)
+                        elif action == "stop":
+                            if self.on_stop_requested:
+                                self.on_stop_requested()
+                            self._status_cache.clear()
+                            await self.broadcast_display_status_if_changed(force_refresh=True)
+                        elif action in ("restart", "shutdown"):
+                            if not is_admin:
+                                await ws.send_str(json.dumps({"type": "error", "message": "Unauthorized"}))
+                                continue
+                            if action == "restart" and self.on_restart_requested:
+                                self.on_restart_requested()
+                            elif action == "shutdown" and self.on_shutdown_requested:
+                                self.on_shutdown_requested()
                     except Exception:
                         pass
         finally:
@@ -2556,9 +3231,10 @@ class WebOverlayServer:
             return
         raw_text = (payload.get("text") or "").strip()
         is_final = bool(payload.get("is_final"))
+        target_cfg_lang = getattr(getattr(self.config, "translation", None), "target_language", "")
 
-        lang_payloads = {}
-        non_english_finals = []
+        lang_payloads: Dict[str, str] = {}
+        non_english_finals_by_lang: Dict[str, list] = {}
 
         for ws, lang in list(self.caption_sockets.items()):
             if lang in ("en", "original", "none", "") or not raw_text:
@@ -2567,69 +3243,115 @@ class WebOverlayServer:
                 msg_str = lang_payloads["en"]
             elif not is_final:
                 if lang not in lang_payloads:
-                    target_cfg_lang = getattr(getattr(self.config, "translation", None), "target_language", "")
                     if payload.get("translated_text") and lang == target_cfg_lang:
-                        custom_payload = {**payload, "text": payload["translated_text"], "original_text": raw_text}
+                        custom_payload = {
+                            **payload,
+                            "text": payload["translated_text"],
+                            "original_text": raw_text,
+                            "translated": True,
+                        }
                     else:
-                        custom_payload = {**payload, "text": raw_text, "original_text": raw_text}
+                        custom_payload = {
+                            **payload,
+                            "text": raw_text,
+                            "original_text": raw_text,
+                            "translated": False,
+                        }
                     lang_payloads[lang] = json.dumps(custom_payload)
                 msg_str = lang_payloads[lang]
             else:
-                non_english_finals.append((ws, lang))
+                non_english_finals_by_lang.setdefault(lang, []).append(ws)
                 continue
 
             self._enqueue_caption(ws, is_final, msg_str)
 
-        if non_english_finals and raw_text:
-            self._caption_translate_seq += 1
-            my_seq = self._caption_translate_seq
+        if non_english_finals_by_lang and raw_text:
+            base_payload = {k: v for k, v in payload.items() if k != "original_text"}
+            my_epoch = self._panic_epoch
             queued_at = time.monotonic()
 
-            async def _translate_and_send():
-                unique_langs = list({lang for ws, lang in non_english_finals if ws in self.caption_sockets})
-                if not unique_langs:
-                    return
+            for lang, targets in non_english_finals_by_lang.items():
+                self._caption_translate_seqs[lang] = self._caption_translate_seqs.get(lang, 0) + 1
+                my_seq = self._caption_translate_seqs[lang]
+                previous = self._caption_translate_chains.get(lang)
 
-                async def _translate_one(lang: str) -> str:
-                    target_cfg_lang = getattr(getattr(self.config, "translation", None), "target_language", "")
-                    if lang == target_cfg_lang and payload.get("translated_text"):
-                        return payload["translated_text"]
-                    if (self._caption_translate_seq - my_seq >= 5) or (
-                        self._caption_translate_seq > my_seq and (time.monotonic() - queued_at) > 3.0
-                    ):
-                        return raw_text
-                    try:
-                        return await asyncio.wait_for(
-                            self.translator.translate_to_language(raw_text, target_lang=lang),
-                            timeout=5.0,
+                async def _chained_lang_translate(
+                    target_lang: str = lang,
+                    lang_targets: list = targets,
+                    prev_task: Optional[asyncio.Task] = previous,
+                    seq_num: int = my_seq,
+                ):
+                    if prev_task is not None and not prev_task.done():
+                        try:
+                            await prev_task
+                        except Exception:
+                            pass
+
+                    if my_epoch != self._panic_epoch:
+                        return
+
+                    active_targets = [
+                        w for w in lang_targets
+                        if w in self.caption_sockets and self.caption_sockets.get(w) == target_lang
+                    ]
+                    if not active_targets:
+                        return
+
+                    did_translate = False
+                    t_text = raw_text
+                    if target_lang == target_cfg_lang and payload.get("translated_text"):
+                        t_text = payload["translated_text"]
+                        did_translate = True
+                    elif (
+                        (self._caption_translate_seqs.get(target_lang, 0) - seq_num >= 5)
+                        or (
+                            self._caption_translate_seqs.get(target_lang, 0) > seq_num
+                            and (time.monotonic() - queued_at) > 3.0
                         )
-                    except (asyncio.TimeoutError, Exception):
-                        return raw_text
+                    ):
+                        t_text = raw_text
+                        did_translate = False
+                    else:
+                        try:
+                            t_text, did_translate = await asyncio.wait_for(
+                                self._translate_with_status(raw_text, target_lang=target_lang),
+                                timeout=5.0,
+                            )
+                        except (asyncio.TimeoutError, Exception):
+                            t_text = raw_text
+                            did_translate = False
 
-                results = await asyncio.gather(*[_translate_one(l) for l in unique_langs], return_exceptions=True)
-                lang_cache = {}
-                for l, res in zip(unique_langs, results):
-                    t_text = res if isinstance(res, str) else raw_text
-                    lang_cache[l] = json.dumps({**payload, "text": t_text, "original_text": raw_text})
+                    if my_epoch != self._panic_epoch:
+                        return
 
-                for ws, lang in non_english_finals:
-                    if ws in self.caption_sockets:
-                        msg_str = lang_cache.get(lang)
-                        if msg_str:
-                            self._enqueue_caption(ws, is_final=True, msg_str=msg_str)
-                await asyncio.sleep(0)
+                    if did_translate and t_text:
+                        out_payload = {
+                            **base_payload,
+                            "text": t_text,
+                            "original_text": raw_text,
+                            "translated": True,
+                        }
+                    else:
+                        out_payload = {
+                            **base_payload,
+                            "text": raw_text,
+                            "translated": False,
+                        }
 
-            previous = self._caption_translate_chain
+                    msg_str = json.dumps(out_payload)
+                    for w in active_targets:
+                        if w in self.caption_sockets and self.caption_sockets.get(w) == target_lang:
+                            self._enqueue_caption(w, is_final=True, msg_str=msg_str)
+                    await asyncio.sleep(0)
 
-            async def _chained_translate_and_send():
-                if previous is not None:
-                    try:
-                        await previous
-                    except Exception:
-                        pass
-                await _translate_and_send()
+                task = asyncio.create_task(_chained_lang_translate())
+                self._caption_translate_chains[lang] = task
 
-            self._caption_translate_chain = asyncio.create_task(_chained_translate_and_send())
+                def _cleanup_chain(done_task: asyncio.Task, chain_lang: str = lang):
+                    if self._caption_translate_chains.get(chain_lang) is done_task:
+                        self._caption_translate_chains.pop(chain_lang, None)
+
+                task.add_done_callback(_cleanup_chain)
 
         if is_final and self.control_sockets and self.history:
             try:
@@ -2678,18 +3400,23 @@ class WebOverlayServer:
             for ws in stale:
                 self.control_sockets.discard(ws)
 
-        # Synchronize config updates with bible overlay sockets
-        if payload.get("type") in ("config_updated", "config_update"):
-            dead_caps = []
+        evt_type = payload.get("type")
+        if evt_type in ("config_updated", "config_update"):
+            public_msg = json.dumps({"type": "config_updated", "config": self.get_public_config_dict()})
             for ws in list(self.caption_sockets.keys()):
-                role = self.socket_roles.get(ws, "caption")
-                if role == "bible":
-                    try:
-                        await ws.send_str(message)
-                    except Exception:
-                        dead_caps.append(ws)
-            for ws in dead_caps:
-                self._close_caption_client(ws)
+                if self.socket_roles.get(ws, "caption") in ("bible", "caption"):
+                    self._enqueue_caption(ws, is_final=True, msg_str=public_msg)
+
+        if evt_type in (
+            "engine_changed",
+            "config_updated",
+            "config_update",
+            "auto_mute_state_changed",
+            "auto_stop_triggered",
+            "engine_switch_progress",
+        ):
+            self._status_cache.clear()
+            await self.broadcast_display_status_if_changed(force_refresh=True)
 
     async def broadcast_vu_level(self, db_level: float):
         """Broadcast audio VU level to dashboard clients."""
@@ -2745,28 +3472,54 @@ class WebOverlayServer:
             logger.info(f"📱 Mobile / Stage View:   http://{lan_ip}:{self.config.overlay.port}/display")
         if getattr(self.config, "update", None) and self.config.update.auto_check and self.updater:
             self._updater_task = asyncio.create_task(self._auto_check_updates_loop())
+        if self._status_push_task is None or self._status_push_task.done():
+            self._status_push_task = asyncio.create_task(self._status_push_loop(stop_when_no_display=False))
         return True
 
     async def stop(self):
         """Stop the web server cleanly with fast timeout."""
+        tasks_to_await = []
+
+        if self._status_push_task:
+            if not self._status_push_task.done():
+                self._status_push_task.cancel()
+                tasks_to_await.append(self._status_push_task)
+            self._status_push_task = None
+
         if self._updater_task:
-            self._updater_task.cancel()
+            if not self._updater_task.done():
+                self._updater_task.cancel()
+                tasks_to_await.append(self._updater_task)
             self._updater_task = None
 
-        if self._caption_translate_chain and not self._caption_translate_chain.done():
-            self._caption_translate_chain.cancel()
-            self._caption_translate_chain = None
+        for task in list(self._caption_translate_chains.values()):
+            if task and not task.done():
+                task.cancel()
+                tasks_to_await.append(task)
+        self._caption_translate_chains.clear()
+        self._caption_translate_seqs.clear()
 
         for task in list(self._snapshot_tasks):
             if not task.done():
                 task.cancel()
+                tasks_to_await.append(task)
         self._snapshot_tasks.clear()
 
         for task in list(self.caption_tasks.values()):
             if not task.done():
                 task.cancel()
+                tasks_to_await.append(task)
         self.caption_tasks.clear()
         self.caption_queues.clear()
+
+        if tasks_to_await:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks_to_await, return_exceptions=True),
+                    timeout=0.5,
+                )
+            except Exception:
+                pass
 
         all_sockets = list(set(self.caption_sockets.keys()) | self.control_sockets)
         self.caption_sockets.clear()
@@ -2785,6 +3538,13 @@ class WebOverlayServer:
             except Exception as e:
                 logger.debug(f"Runner cleanup error or timeout: {e}")
             self.runner = None
+
+        if getattr(self, "_owns_translator", False) and self.translator and hasattr(self.translator, "close"):
+            try:
+                self.translator.close()
+            except Exception as e:
+                logger.debug(f"Error closing owned translator: {e}")
+
         logger.info("Overlay and API server stopped.")
 
 
@@ -2835,6 +3595,8 @@ class WebOverlayServer:
 
     async def _handle_gemini_models(self, request: web.Request) -> web.Response:
         """Return available Gemini models categorized by task and check deprecation status."""
+        if not self._check_auth(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
         from ..gemini_models import scan_gemini_models, check_model_deprecation
         api_key = self.config.gemini_live.api_key or os.environ.get("GEMINI_API_KEY", "")
         data = await scan_gemini_models(api_key=api_key, force_refresh=False)
@@ -3157,7 +3919,7 @@ class WebOverlayServer:
 
     async def _handle_post_bible_context(self, request: web.Request) -> web.Response:
         """Set or clear active sermon scripture context."""
-        if not self._check_auth(request):
+        if not self._check_operator_auth(request):
             return web.json_response({"error": "Unauthorized"}, status=401)
         data = await request.json()
         action = data.get("action", "")
@@ -3229,34 +3991,22 @@ class WebOverlayServer:
             "show_on_stream_overlay": show_on_stream,
             "show_on_stage_display": show_on_stage,
         }
-        
-        # Broadcast to overlay WebSockets (/ws, /ws/bible, /ws/stage)
-        dead_caps = []
+        msg_str = json.dumps(msg)
+
         for ws in list(self.caption_sockets.keys()):
             role = self.socket_roles.get(ws, "caption")
-            # Dedicated scripture overlay ALWAYS receives scripture
             if role == "bible":
                 pass
-            # Stage prompter receives scripture only if stage display is enabled
             elif role == "display" and not show_on_stage:
                 continue
-            # Main caption overlay (OBS overlay) receives scripture ONLY if explicitly enabled
             elif role == "caption" and not show_on_stream:
                 continue
+            self._enqueue_caption(ws, is_final=True, msg_str=msg_str)
 
-            try:
-                await ws.send_json(msg)
-            except Exception:
-                dead_caps.append(ws)
-        for ws in dead_caps:
-            self.caption_sockets.pop(ws, None)
-            self.socket_roles.pop(ws, None)
-            
-        # Broadcast to control dashboards & docks (/api/control/ws)
         dead_ctrls = []
-        for ws in self.control_sockets:
+        for ws in list(self.control_sockets):
             try:
-                await ws.send_json(msg)
+                await ws.send_str(msg_str)
             except Exception:
                 dead_ctrls.append(ws)
         for ws in dead_ctrls:
@@ -3264,23 +4014,25 @@ class WebOverlayServer:
 
     async def dismiss_scripture(self):
         """Dismiss active scripture popup."""
-        msg = {"type": "scripture_dismiss", "timestamp": time.time()}
+        msg_str = json.dumps({"type": "scripture_dismiss", "timestamp": time.time()})
         for ws in list(self.caption_sockets.keys()):
-            try:
-                await ws.send_json(msg)
-            except Exception:
-                pass
+            self._enqueue_caption(ws, is_final=True, msg_str=msg_str)
+        dead_ctrls = []
         for ws in list(self.control_sockets):
             try:
-                await ws.send_json(msg)
+                await ws.send_str(msg_str)
             except Exception:
-                pass
+                dead_ctrls.append(ws)
+        for ws in dead_ctrls:
+            self.control_sockets.discard(ws)
 
     async def _handle_updater_status(self, request: web.Request) -> web.Response:
         """Return current version and cached update status."""
         if not self.updater:
             return web.json_response({"error": "Updater not configured", "update_available": False})
         force = request.query.get("force", "false").lower() in ("true", "1", "yes")
+        if force and not self._check_auth(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
         status = await self.updater.check_update(force=force)
         return web.json_response(status)
 

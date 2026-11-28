@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 import re
 from typing import Any, Dict, Optional, Set, Tuple
@@ -147,9 +148,38 @@ _CAMELCASE_PATTERN = re.compile(r"([a-z])([A-Z])|(\bI)([A-Z][a-z])")
 
 # Precompiled apostrophe-glued contraction pattern (e.g. We'reregardless, doesn'tstop, God'skingdom)
 _APOSTROPHE_GLUED_PATTERN = re.compile(
-    r"\b([A-Za-z]+[\'’](?:re|ve|ll|d|m|t|s))([A-Za-z]{2,})\b",
+    r"\b([A-Za-z]+)([\'’])(re|ve|ll|d|m|t|s)([A-Za-z]{2,})\b",
     re.IGNORECASE,
 )
+
+# Surname particles that precede post-apostrophe surname stems (e.g. D'Orsay, M'Carthy, O'Malley)
+_APOSTROPHE_SURNAME_PREFIXES: frozenset[str] = frozenset({
+    "o", "d", "m", "l", "mc", "mac", "de", "le", "la", "da", "di", "du", "st",
+})
+
+
+def _split_apostrophe_glued(m: re.Match) -> str:
+    """Split glued contractions/possessives while preserving apostrophe surnames (O'Malley, D'Souza, etc.)."""
+    prefix, apo, suffix, rem = m.group(1), m.group(2), m.group(3), m.group(4)
+    p_low = prefix.lower()
+    s_low = suffix.lower()
+
+    # Title-cased post-apostrophe stem (e.g. O'Malley, O'Sullivan, D'Souza, De'Souza):
+    # contractions/possessives never capitalize only the suffix letter before lowercase letters.
+    if suffix[0].isupper() and rem[0].islower():
+        return m.group(0)
+    # Bound apostrophe surname particles (de'souza, DE'SOUZA, LE'VEON, mc'donald, st'denis, la'shaun, etc.).
+    if p_low in _APOSTROPHE_SURNAME_PREFIXES:
+        return m.group(0)
+    # Single-letter prefix: only "I" is a valid contraction stem (I'm, I'll, I've, I'd).
+    if len(p_low) == 1:
+        if p_low != "i" or s_low not in ("m", "ll", "ve", "d"):
+            return m.group(0)
+    # "'t" contractions always end with "n" (don't, doesn't, can't, won't, etc.).
+    elif s_low == "t" and not p_low.endswith("n"):
+        return m.group(0)
+
+    return f"{prefix}{apo}{suffix} {rem}"
 
 # Prefixes for concatenated word repair
 _CONCAT_PREFIXES: Tuple[str, ...] = (
@@ -301,12 +331,237 @@ _CONCAT_WHITELIST: Set[str] = {
     "internationals", "transformation", "transformations", "imperceptibly", "imperceptible",
     "extraordinary", "supernatural", "unanswered", "overlook", "overlooked", "underneath",
     "downtown", "bookstore", "bookstores",
+    # Apostrophe-free contraction keys (restored later by TextFormatter.CONTRACTIONS)
+    "werent", "youre", "theyre", "youve", "theyve", "weve", "youll", "theyll",
+    "dont", "cant", "wont", "didnt", "doesnt", "isnt", "arent", "wasnt",
+    "havent", "hasnt", "hadnt", "couldnt", "shouldnt", "wouldnt",
+    "thats", "whats", "hows", "wheres", "whos", "theres", "heres",
+    # Modern English, streaming, software, and media compound words
+    "feedback", "feedbacks", "software", "softwares",
+    "livestream", "livestreams", "livestreamed", "livestreaming", "livestreamer", "livestreamers",
+    "offline", "download", "downloads", "downloaded", "downloading",
+    "upload", "uploads", "uploaded", "uploading",
+    "setup", "login", "backup", "backups", "checkout", "hardware", "firmware",
+    "password", "passwords", "username", "usernames", "frontend", "backend",
+    "workflow", "workflows", "workaround", "workarounds", "outage", "outages",
+    "timeline", "timelines", "roadmap", "roadmaps", "checklist", "checklists",
+    "milestone", "milestones", "spreadsheet", "spreadsheets", "screenshot", "screenshots",
+    "whiteboard", "whiteboards", "dashboard", "dashboards", "keyboard", "keyboards",
+    "headset", "headsets", "bandwidth", "broadband", "throughput",
+    "timeout", "timeouts", "callback", "callbacks", "fallback", "fallbacks",
+    "rollout", "rollouts", "rollback", "rollbacks", "downgrade", "downgrades",
+    "troubleshoot", "troubleshooting", "podcast", "podcasts", "podcasting",
+    "webcam", "webcams", "webpage", "webpages", "webserver", "webinar", "webinars",
+    "voicemail", "mailbox", "email", "emails", "emailed", "emailing",
+    "smartphone", "smartphones", "laptop", "laptops", "desktop", "desktops",
+    "autoplay", "fullscreen", "dropdown", "popup", "popups", "sidebar", "toolbar", "scrollbar",
+    "bookmark", "bookmarks", "hyperlink", "hyperlinks", "playlist", "playlists", "playback",
+    "restart", "restarts", "restarted", "restarting", "shutdown", "shutdowns",
+    "startup", "startups", "standby", "network", "networks", "networking",
+    "firewall", "firewalls", "server", "servers", "client", "clients",
+    "browser", "browsers", "plugin", "plugins", "addon", "addons",
+    "update", "updates", "updated", "updating", "upgrade", "upgrades", "upgraded", "upgrading",
+    "homepage", "homepages", "newsletter", "newsletters", "signup", "signout", "signin",
+    "checkup", "followup", "breakout", "breakthrough", "comeback", "drawback",
+    "setback", "cutback", "flashback", "payback", "pushback", "throwback",
+    "playground", "workout", "workouts", "handout", "handouts", "hangout", "hangouts",
+    "layout", "layouts", "blackout", "burnout", "dropout", "lockout", "lookout", "turnout",
+    # Additional modern/church words & inflections (R2.1)
+    "asset", "assets", "platform", "platforms", "framework", "frameworks",
+    "overview", "overviews", "outline", "outlines", "headline", "headlines",
+    "guideline", "guidelines", "deadline", "deadlines", "baseline", "baselines",
+    "lifeline", "sideline", "underline", "notebook", "notebooks",
+    "noteworthy", "noticeable", "allowable",
+    "hotspot", "hotspots", "touchscreen", "earbuds", "streamline", "waterproof",
+    "airdrop", "facetime", "powerpoint", "passcode", "passcodes",
+    "comebacks", "drawbacks", "setbacks", "standbys", "signups", "checkups",
+    "followups", "breakouts", "breakthroughs", "cutbacks", "flashbacks",
+    "paybacks", "pushbacks", "throwbacks",
+    "inlet", "inmate", "inquest", "insect", "inset", "insure", "intake",
+    "asphalt", "assort", "forage", "formidable", "fortnight",
+    "feedlot", "feedstock", "headcount", "headfirst", "headlight", "headquarters",
+    "headroom", "headway", "heartache", "heartbeat", "heartbreak", "heartfelt",
+    "heartland", "heartwarming", "heavenward", "thereunder", "wasabi",
+    "watchdog", "waterfall", "waterfront", "watermark", "watershed",
+    "webcast", "wellbeing", "westbound", "wholesale",
 }
+
+_MODERN_CHURCH_TECH_WORDS: frozenset[str] = frozenset({
+    "adoration", "benediction", "doxology", "shea",
+    "chrome", "firefox", "header", "headers", "footer", "footers",
+    "output", "outputs", "outlook", "outlooks", "outgoing", "indoor", "indoors",
+    "outfit", "outfits", "outgrow", "outright", "outset", "outsmart",
+    "workshop", "workshops", "moonlight", "spotlight", "overtime", "overseas",
+    "underwrite", "headache", "headaches", "earthward", "formatter", "formatters",
+    "logout", "tooltip", "tooltips", "checkbox", "checkboxes", "passphrase",
+    "clipboard", "motherboard", "seashell", "actor", "actors", "incorrect",
+    "inbox", "inbound", "inline", "insecure", "teamwork", "homework",
+    "healthcare", "classroom", "bathroom", "eyewitness", "landlord",
+    "backstage", "offshore", "deadlock", "islet", "abhorrent", "accountant",
+    "actionable", "hello",
+    # Common in- / on- / out- / over- / under- words for cross-platform coverage
+    "inborn", "incense", "include", "income", "index", "indict", "induce",
+    "indulge", "infant", "infect", "infer", "inflate", "inflict", "inform",
+    "infuse", "ingest", "inhale", "inherit", "inhibit", "initial", "inject",
+    "injure", "injustice", "inland", "inlay", "innate", "inner", "innocent",
+    "innovate", "inquire", "inquiry", "insane", "inscribe", "insert",
+    "insist", "inspect", "inspire", "install", "instance", "instant",
+    "instinct", "institute", "instruct", "instrument", "insult", "intact",
+    "integrate", "integrity", "intellect", "intend", "intense", "intent",
+    "interact", "interest", "interfere", "interior", "internal", "interpret",
+    "interrupt", "interval", "intervene", "interview", "intimate", "into",
+    "intricate", "intrigue", "introduce", "intrude", "intuition", "invade",
+    "invalid", "invaluable", "invariable", "invent", "inventory", "invert",
+    "invest", "investigate", "invisible", "invite", "invoice", "invoke",
+    "involve", "inward", "inwards",
+    # Common everyday, compound, and negative in- words for cross-platform coverage
+    "heater", "tornado", "alternative", "forthcoming", "deadbeat", "deadpan",
+    "handbook", "textbook", "workbook", "cookbook", "fireworks", "firework",
+    "scrapbook", "storybook", "yearbook", "sketchbook", "playbook",
+    "butterfly", "campfire", "countdown", "doorbell", "eyeball", "eyebrow",
+    "fingernail", "fireplace", "flashlight", "football", "grapefruit", "handshake",
+    "honeybee", "honeymoon", "lipstick", "milkshake", "newspaper", "nightmare",
+    "pineapple", "railroad", "raincoat", "raindrop", "roommate", "sandbox",
+    "seafood", "sidewalk", "snowball", "softball", "someday", "starlight",
+    "streetlight", "suitcase", "sunburn", "sweetheart", "tablecloth", "teardrop",
+    "timetable", "toothbrush", "touchdown", "trademark", "treadmill", "typewriter",
+    "wallpaper", "wavelength", "wheelchair", "wildfire", "wildlife", "windmill",
+    "windshield", "wristband", "wristwatch",
+    "inaccurate", "inaccurately", "inaction", "inactive", "inactivity", "inadequate",
+    "inadmissible", "inadvisable", "inapplicable", "inappropriate", "inapt",
+    "inattention", "inattentive", "inaudible", "incapable", "incapacity",
+    "incautious", "incoherent", "incomplete", "incompetent", "inconclusive",
+    "inconsistent", "inconvenient", "inconvenience", "incredible",
+    "indecent", "indefinite", "indefinitely", "independent", "indifferent",
+    "indirect", "indirectly", "indiscreet", "indispensable", "indistinct",
+    "inedible", "ineffective", "inefficient", "ineligible", "inequality",
+    "inequity", "inescapable", "inessential", "inexact", "inexcusable",
+    "inexpensive", "inexperienced", "infallible", "infamous", "infinite",
+    "inflexible", "informal", "infrequent", "ingratitude", "inhospitable",
+    "inhuman", "inoffensive", "inopportune", "inordinate", "inorganic",
+    "inpatient", "insanity", "insensitive", "inseparable", "insignificant",
+    "insincere", "insincerity", "insoluble", "instability", "insufficient",
+    "intangible", "intentional", "intolerable", "intolerant", "intractable",
+    "involuntary", "invulnerable",
+    # Everyday, modern, and back-/dead-/some- compounds missing from bible.db / 1934 Webster's
+    "touchpad", "mousepad", "trackpad", "ethernet", "anytime", "parttime",
+    "fulltime", "nighttime", "airplane", "airplanes", "airport", "airports",
+    "seaport", "passport", "carport", "dishwasher", "dishwashers",
+    "infraction", "infractions", "infringe", "infringed", "infringes", "infringing",
+    "ingrain", "ingrained", "intonation", "inverse", "inobedience",
+    "turnstile", "beehive", "keynote", "drugstore", "forgather", "forestall",
+    "hereto", "arrowstone", "drumskin",
+    "overall", "overalls", "outside", "outdoors", "outcome", "outcomes",
+    "aftermath", "afternoon", "afterward", "afterwards",
+    "deadeye", "deadfall", "deadhead", "deadlight", "deadwood",
+    "someplace", "someway", "someways", "somehow",
+    "backache", "backboard", "backdoor", "backdrop", "backfield", "backfire",
+    "backhand", "backlash", "backlog", "backside", "backstroke", "backtrack",
+    "backyard", "backward", "backwards",
+})
+_CONCAT_WHITELIST.update(_MODERN_CHURCH_TECH_WORDS)
 
 _A_GLUED_TARGETS = frozenset({"name", "one", "two", "three", "few", "lot", "bit", "little", "great", "good", "new", "big", "small", "church", "student", "person", "child", "kid", "friend", "family", "member", "pastor", "leader", "teacher", "group", "class", "course", "place", "time", "year", "month", "week", "day", "moment", "minute", "second", "story", "question", "conversation", "relationship", "gift", "blessing", "prayer", "song", "sermon", "message"})
 
 _CONCAT_WORD_PATTERN = re.compile(r"\b([A-Za-z]+)\b")
+_BIBLE_TAG_STRIP_PATTERN = re.compile(
+    r"<sup\b[^>]*>.*?</sup>|<S\b[^>]*>.*?</S>|<[^>]+>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Archaic / rare / heraldry dictionary entries that collide with genuine glued
+# two-word phrases (e.g. "formy" vs "for my", "tobe" vs "to be") and must NOT
+# block concatenated-word splitting.
+_GLUED_DICT_COLLISIONS: frozenset[str] = frozenset({
+    "formy", "forme", "tobe", "toher", "toit", "toman", "toup", "thishow",
+    "forhow", "forby", "forlet", "nother", "notour", "sheat", "theat",
+    "ascan", "asor", "asway", "atis", "atour", "bygo", "byon", "inbe",
+    "inby", "inone", "insee", "ismy", "ither", "myall", "nohow", "noup",
+    "noway", "orby", "orlet", "soam", "soget", "soso", "toat", "toby", "weam",
+})
+
+# Truly bound derivational suffixes (never standalone free words) — universal in Step 3.
+_TRULY_BOUND_SUFFIXES: frozenset[str] = frozenset({
+    "less", "able", "ible", "ish", "age", "wise", "let", "ward", "wards",
+    "fully", "fulness", "ability", "ibility", "ality", "arity", "osity",
+    "icity", "ivity", "ment", "ness", "tion", "sion", "ation", "ition",
+    "ution", "ance", "ence", "ancy", "ency", "ant", "ent", "ary", "ory",
+    "ery", "ous", "ious", "eous", "ive", "ative", "itive", "ize", "ise",
+    "ify", "ate", "dom", "hood", "ship", "some", "ling", "fold", "most",
+    "proof", "maker", "making", "ally", "kin", "keeper", "worker", "holder",
+    "headed", "hearted", "writer", "ado",
+})
+
+# Truly bound classical / Latinate prefixes — universal in Step 3.
+_BOUND_CLASSICAL_PREFIXES: frozenset[str] = frozenset({
+    "non", "pre", "pro", "sub", "anti", "semi", "inter", "intra", "trans",
+    "poly", "mono", "multi", "post", "super", "hyper", "ultra", "mega",
+    "micro", "macro", "mini", "auto", "tele", "bio", "geo", "eco", "neo",
+    "pseudo", "quasi", "counter", "afore", "alter", "extra", "mid",
+})
+
+# Windows (use_dict=False) Step 3 compound-tail & prepositional-prefix fallback guards.
+_WIN_COMPOUND_TAILS: frozenset[str] = frozenset({
+    "like", "man", "men", "woman", "women", "hip", "weed", "work", "works",
+    "wood", "head", "fish", "stone", "berry", "way", "house", "bird", "board",
+    "flower", "land", "tail", "back", "craft", "worm", "root", "book", "books",
+    "ware", "master", "smith", "room", "skin", "leaf", "boat", "piece", "hole",
+    "bush", "beat", "pan", "table", "paper", "mill", "cloth", "stick", "bell",
+    "ball", "mark", "walk", "mate", "case", "box", "light", "coat", "drop",
+    "band", "fly", "fruit", "chair", "burn", "side", "time", "line", "port",
+    "door", "yard", "field", "fire", "hand", "lash", "log", "stroke", "track",
+    "store", "hive", "note", "pad", "net",
+})
+_WIN_PHRASE_MODIFIERS_W1: frozenset[str] = frozenset({
+    "good", "great", "hard", "holy", "wrong", "right", "true", "rich", "poor",
+    "wise", "blind", "god", "look", "turn", "step", "hold", "come", "walk",
+    "live", "stay", "rest", "stand", "trust", "hope", "every", "many", "much",
+    "more", "most", "some", "real", "same", "other", "different", "new", "old",
+    "big", "small", "long", "high", "deep", "open", "free", "pure", "clean",
+    "evil", "wicked", "dark", "own", "first", "last", "next", "each", "both",
+    "such", "only", "very", "just",
+})
+_WIN_PREP_PREFIXES: frozenset[str] = frozenset({
+    "over", "under", "out", "after", "down", "above", "forth", "cross", "fore",
+})
+_WIN_PREP_PHRASE_W2: frozenset[str] = frozenset({
+    "my", "his", "her", "our", "your", "their", "the", "this", "that",
+    "these", "those", "them", "him", "us", "me", "you", "it", "all",
+    "god", "lord", "jesus", "christ", "into", "from", "to", "of", "in",
+    "on", "at", "by", "for", "with", "home", "here", "there", "now",
+    "again", "away",
+})
+
+# Standard English doublable final consonants and non-verb stems excluded from inflection matching
+_DOUBLABLE_CONSONANTS: frozenset[str] = frozenset("bdfglmnprstz")
+_NON_VERB_STEMS: frozenset[str] = frozenset({
+    "there", "these", "here", "were", "where", "whose", "those", "thebe", "tocome",
+    "your", "hers", "ours", "theirs", "only", "very", "also", "into", "onto",
+    "upon", "about", "after", "under", "over", "with", "from", "every", "some",
+    "many", "such",
+})
+_NON_VERB_3LETTER_STEMS: frozenset[str] = frozenset({
+    "for", "and", "the", "but", "not", "our", "his", "her", "who", "all",
+    "any", "few", "too", "are", "was", "she", "you", "say", "may", "way",
+    "day", "one", "two", "six", "ten", "now", "how", "why",
+})
+_FUNCTION_3LETTER_WORDS: frozenset[str] = frozenset({
+    "for", "and", "the", "all", "but", "not", "our", "his", "her", "who",
+    "any", "few", "are", "was", "she", "you", "can", "had", "has", "did",
+    "may", "now", "one", "two", "out",
+})
+
+# Narrowed adjectival/verbal in- suffixes for use_dict=False Step 1 guard only
+_IN_ADJ_SUFFIXES: Tuple[str, ...] = (
+    "able", "ible", "ably", "ibly", "ability", "ibility",
+    "ate", "ated", "ates", "ating", "ately",
+    "ive", "ively", "ant", "ent", "antly", "ently",
+    "ous", "ously", "ical", "ically", "ual", "ually",
+)
+_STEP3_2LETTER_W2: frozenset[str] = frozenset({"go", "to", "up", "in", "by", "do", "so", "of", "my"})
+
 _KNOWN_WORDS: Set[str] = set()
+_DICT_WORDS: Optional[Set[str]] = None
 
 
 def _get_known_words() -> Set[str]:
@@ -404,7 +659,58 @@ def _get_known_words() -> Set[str]:
         "intimidating", "professional", "professionals", "opportunity", "opportunities",
         "decoration", "decorations", "appreciate", "apocalypse", "something",
         "downtown", "bookstore", "bookstores",
+        # Modern English, streaming, software, and media vocabulary
+        "feedback", "feedbacks", "software", "softwares",
+        "livestream", "livestreams", "livestreamed", "livestreaming", "livestreamer", "livestreamers",
+        "offline", "download", "downloads", "downloaded", "downloading",
+        "upload", "uploads", "uploaded", "uploading",
+        "setup", "login", "backup", "backups", "checkout", "hardware", "firmware",
+        "password", "passwords", "username", "usernames", "frontend", "backend",
+        "workflow", "workflows", "workaround", "workarounds", "outage", "outages",
+        "timeline", "timelines", "roadmap", "roadmaps", "checklist", "checklists",
+        "milestone", "milestones", "spreadsheet", "spreadsheets", "screenshot", "screenshots",
+        "whiteboard", "whiteboards", "dashboard", "dashboards", "keyboard", "keyboards",
+        "headset", "headsets", "bandwidth", "broadband", "throughput",
+        "timeout", "timeouts", "callback", "callbacks", "fallback", "fallbacks",
+        "rollout", "rollouts", "rollback", "rollbacks", "downgrade", "downgrades",
+        "troubleshoot", "troubleshooting", "podcast", "podcasts", "podcasting",
+        "webcam", "webcams", "webpage", "webpages", "webserver", "webinar", "webinars",
+        "voicemail", "mailbox", "email", "emails", "emailed", "emailing",
+        "smartphone", "smartphones", "laptop", "laptops", "desktop", "desktops",
+        "autoplay", "fullscreen", "dropdown", "popup", "popups", "sidebar", "toolbar", "scrollbar",
+        "bookmark", "bookmarks", "hyperlink", "hyperlinks", "playlist", "playlists", "playback",
+        "restart", "restarts", "restarted", "restarting", "shutdown", "shutdowns",
+        "startup", "startups", "standby", "network", "networks", "networking",
+        "firewall", "firewalls", "server", "servers", "client", "clients",
+        "browser", "browsers", "plugin", "plugins", "addon", "addons",
+        "update", "updates", "updated", "updating", "upgrade", "upgrades", "upgraded", "upgrading",
+        "homepage", "homepages", "newsletter", "newsletters", "signup", "signout", "signin",
+        "checkup", "followup", "breakout", "breakthrough", "comeback", "drawback",
+        "setback", "cutback", "flashback", "payback", "pushback", "throwback",
+        "playground", "workout", "workouts", "handout", "handouts", "hangout", "hangouts",
+        "layout", "layouts", "blackout", "burnout", "dropout", "lockout", "lookout", "turnout",
+        # Additional modern/church words & inflections (R2.1)
+        "asset", "assets", "platform", "platforms", "framework", "frameworks",
+        "overview", "overviews", "outline", "outlines", "headline", "headlines",
+        "guideline", "guidelines", "deadline", "deadlines", "baseline", "baselines",
+        "lifeline", "sideline", "underline", "notebook", "notebooks",
+        "noteworthy", "noticeable", "allowable",
+        "hotspot", "hotspots", "touchscreen", "earbuds", "streamline", "waterproof",
+        "airdrop", "facetime", "powerpoint", "passcode", "passcodes",
+        "comebacks", "drawbacks", "setbacks", "standbys", "signups", "checkups",
+        "followups", "breakouts", "breakthroughs", "cutbacks", "flashbacks",
+        "paybacks", "pushbacks", "throwbacks",
+        "inlet", "inmate", "inquest", "insect", "inset", "insure", "intake",
+        "asphalt", "assort", "forage", "formidable", "fortnight",
+        "feedlot", "feedstock", "headcount", "headfirst", "headlight", "headquarters",
+        "headroom", "headway", "heartache", "heartbeat", "heartbreak", "heartfelt",
+        "heartland", "heartwarming", "heavenward", "thereunder", "wasabi",
+        "watchdog", "waterfall", "waterfront", "watermark", "watershed",
+        "webcast", "wellbeing", "westbound", "wholesale",
     }
+    words.update(_VALID_2LETTER_WORDS)
+    words.update(_MODERN_CHURCH_TECH_WORDS)
+    words.update(_domain_single_alpha_words())
 
     db_path = Path(__file__).parent / "data" / "bible.db"
     if db_path.exists():
@@ -413,15 +719,232 @@ def _get_known_words() -> Set[str]:
             conn = sqlite3.connect(str(db_path))
             cur = conn.cursor()
             cur.execute("SELECT text FROM verses")
+            lower_tokens: Set[str] = set()
+            upper_counts: Counter[str] = Counter()
             for row in cur:
-                for w in re.findall(r"[a-zA-Z]+", row[0]):
-                    words.add(w.lower())
+                clean_verse = _BIBLE_TAG_STRIP_PATTERN.sub(" ", row[0])
+                for tok in re.findall(r"[a-zA-Z]+(?:['’\-][a-zA-Z]+)*", clean_verse):
+                    if "'" not in tok and "’" not in tok and "-" not in tok and len(tok) >= 3:
+                        low_tok = tok.lower()
+                        if tok[0].islower():
+                            lower_tokens.add(low_tok)
+                        else:
+                            upper_counts[low_tok] += 1
+            words.update(lower_tokens)
+            # Only include capitalized-only biblical proper nouns if they are >= 5 chars
+            # and frequent (>= 5 occurrences), avoiding short obscure OT names (e.g. Ater, Ner, Abi).
+            for up_tok, count in upper_counts.items():
+                if up_tok not in lower_tokens and len(up_tok) >= 5 and count >= 5:
+                    words.add(up_tok)
             conn.close()
         except Exception:
             pass
 
     _KNOWN_WORDS = words
     return _KNOWN_WORDS
+
+
+def _get_dict_words() -> Set[str]:
+    """Lazy-load system English dictionary words (if present) for false-split prevention only."""
+    global _DICT_WORDS
+    if _DICT_WORDS is not None:
+        return _DICT_WORDS
+
+    loaded: Set[str] = set()
+    for dict_path in (Path("/usr/share/dict/words"), Path("/usr/dict/words")):
+        if dict_path.is_file():
+            try:
+                with open(dict_path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        w = line.strip()
+                        if w.isalpha() and w.islower() and len(w) >= 4 and w not in _GLUED_DICT_COLLISIONS:
+                            loaded.add(w)
+                break
+            except Exception:
+                pass
+    _DICT_WORDS = loaded
+    return _DICT_WORDS
+
+
+def _is_step1_glued(low: str) -> bool:
+    """Return True if low cleanly splits via Step 1 (_CONCAT_PREFIXES + known)."""
+    known = _get_known_words()
+    for p in _CONCAT_PREFIXES:
+        if low.startswith(p):
+            rem = low[len(p):]
+            if not rem:
+                continue
+            if len(rem) == 1 and rem not in ("a", "i"):
+                continue
+            if len(rem) == 2 and rem not in _VALID_2LETTER_WORDS:
+                continue
+            if rem in known or rem in ("a", "i"):
+                return True
+    return False
+
+
+def _has_regular_inflection(
+    low: str,
+    lexicon: Set[str],
+    include_derivational: bool = False,
+    *,
+    allow_4char_ed: bool = True,
+    allow_4char_ing_s1: bool = True,
+) -> bool:
+    """Return True if low (or a standard regular inflection of a stem in lexicon) is valid."""
+    if not lexicon or low in _GLUED_DICT_COLLISIONS:
+        return False
+    if low in lexicon:
+        return True
+    if len(low) >= 5 and low.endswith("s") and not low.endswith("ss") and len(low[:-1]) >= 4 and low[:-1] in lexicon:
+        return True
+    if len(low) >= 6 and low.endswith("es"):
+        stem = low[:-2]
+        if (
+            len(stem) >= 4
+            and not stem.endswith("e")
+            and stem not in _NON_VERB_STEMS
+            and stem.endswith(("s", "x", "z", "ch", "sh", "o"))
+            and stem in lexicon
+        ):
+            return True
+    if len(low) >= 6 and low.endswith("ies"):
+        stem = low[:-3]
+        if len(stem) >= 3 and stem[-1] not in "aeiou" and (stem + "y") in lexicon:
+            return True
+    if len(low) >= 6 and low.endswith("ed"):
+        stem = low[:-2]
+        if (
+            (len(stem) >= 5 or (len(stem) == 4 and (allow_4char_ed or not _is_step1_glued(low))))
+            and not stem.endswith("e")
+            and stem not in _NON_VERB_STEMS
+            and (stem[-1] != "y" or stem[-2] in "aeiou")
+            and stem in lexicon
+        ):
+            return True
+        e_stem = low[:-1]
+        if len(e_stem) >= 5 and e_stem not in _NON_VERB_STEMS and e_stem in lexicon:
+            return True
+        if low[-3] == low[-4] and low[-3] in _DOUBLABLE_CONSONANTS:
+            d_stem = low[:-3]
+            if len(d_stem) >= 4 and d_stem not in _NON_VERB_STEMS and d_stem in lexicon:
+                return True
+            if include_derivational and len(d_stem) == 3 and d_stem not in _NON_VERB_3LETTER_STEMS and d_stem in lexicon:
+                return True
+    if len(low) >= 6 and low.endswith("ied"):
+        stem = low[:-3]
+        if len(stem) >= 3 and stem[-1] not in "aeiou" and (stem + "y") in lexicon:
+            return True
+    if len(low) >= 7 and low.endswith("ing"):
+        stem = low[:-3]
+        if (
+            (len(stem) >= 5 or (len(stem) == 4 and (allow_4char_ing_s1 or not _is_step1_glued(low))))
+            and stem not in _NON_VERB_STEMS
+            and (not stem.endswith("e") or stem.endswith(("ee", "oe", "ye")))
+            and stem in lexicon
+        ):
+            return True
+        e_stem = low[:-3] + "e"
+        if len(e_stem) >= 5 and e_stem not in _NON_VERB_STEMS and e_stem in lexicon:
+            return True
+        if low[-4] == low[-5] and low[-4] in _DOUBLABLE_CONSONANTS:
+            d_stem = low[:-4]
+            if len(d_stem) >= 4 and d_stem not in _NON_VERB_STEMS and d_stem in lexicon:
+                return True
+            if include_derivational and len(d_stem) == 3 and d_stem not in _NON_VERB_3LETTER_STEMS and d_stem in lexicon:
+                return True
+    if include_derivational:
+        if len(low) >= 6 and low.endswith("er"):
+            stem = low[:-2]
+            if (
+                len(stem) >= 4
+                and not stem.endswith("e")
+                and stem not in _NON_VERB_STEMS
+                and (stem[-1] != "y" or stem[-2] in "aeiou")
+                and stem in lexicon
+            ):
+                return True
+            e_stem = low[:-1]
+            if len(e_stem) >= 5 and e_stem not in _NON_VERB_STEMS and e_stem in lexicon:
+                return True
+            if (
+                len(low) >= 7
+                and low[-3] == low[-4]
+                and low[-3] in _DOUBLABLE_CONSONANTS
+                and low[:-3] not in _NON_VERB_STEMS
+                and low[:-3] in lexicon
+            ):
+                return True
+        if len(low) >= 6 and low.endswith("ier"):
+            stem = low[:-3]
+            if len(stem) >= 3 and stem[-1] not in "aeiou" and (stem + "y") in lexicon:
+                return True
+        if len(low) >= 7 and low.endswith("ers"):
+            stem = low[:-3]
+            if (
+                len(stem) >= 4
+                and not stem.endswith("e")
+                and stem not in _NON_VERB_STEMS
+                and (stem[-1] != "y" or stem[-2] in "aeiou")
+                and stem in lexicon
+            ):
+                return True
+            e_stem = low[:-2]
+            if len(e_stem) >= 5 and e_stem not in _NON_VERB_STEMS and e_stem in lexicon:
+                return True
+            if (
+                len(low) >= 8
+                and low[-4] == low[-5]
+                and low[-4] in _DOUBLABLE_CONSONANTS
+                and low[:-4] not in _NON_VERB_STEMS
+                and low[:-4] in lexicon
+            ):
+                return True
+        if len(low) >= 7 and low.endswith("iers"):
+            stem = low[:-4]
+            if len(stem) >= 3 and stem[-1] not in "aeiou" and (stem + "y") in lexicon:
+                return True
+        if len(low) >= 6 and low.endswith("ly"):
+            stem = low[:-2]
+            if len(stem) >= 4 and stem not in _NON_VERB_STEMS and stem in lexicon:
+                return True
+        if len(low) >= 7 and low.endswith("est"):
+            stem = low[:-3]
+            if (
+                len(stem) >= 4
+                and not stem.endswith("e")
+                and stem not in _NON_VERB_STEMS
+                and (stem[-1] != "y" or stem[-2] in "aeiou")
+                and stem in lexicon
+            ):
+                return True
+            e_stem = low[:-2]
+            if len(e_stem) >= 5 and e_stem not in _NON_VERB_STEMS and e_stem in lexicon:
+                return True
+        if len(low) >= 7 and low.endswith("iest"):
+            stem = low[:-4]
+            if len(stem) >= 3 and stem[-1] not in "aeiou" and (stem + "y") in lexicon:
+                return True
+        if len(low) >= 8 and low.endswith(("ness", "less", "ment")):
+            stem = low[:-4]
+            if len(stem) >= 4 and stem not in _NON_VERB_STEMS and stem in lexicon:
+                return True
+        if len(low) >= 7 and low.endswith("ful"):
+            stem = low[:-3]
+            if len(stem) >= 4 and stem not in _NON_VERB_STEMS and stem in lexicon:
+                return True
+    return False
+
+
+def _is_dict_word(low: str) -> bool:
+    """Return True if low (or a standard regular inflection of a stem >= 4) is a known English word."""
+    return _has_regular_inflection(
+        low,
+        _get_dict_words(),
+        include_derivational=False,
+        allow_4char_ed=False,
+        allow_4char_ing_s1=False,
+    )
 
 
 def _format_split(w: str, idx: int) -> str:
@@ -453,10 +976,22 @@ def _format_split3(w: str, idx1: int, idx2: int) -> str:
 
 def _split_concat_token(m: re.Match) -> str:
     w = m.group(1)
+    # Protect post-apostrophe surname stems (e.g. D'Orsay, M'Carthy, O'Malley, De'Souza, d'Artagnan)
+    start = m.start(1)
+    if start >= 2 and m.string[start - 1] in ("'", "’"):
+        idx = start - 2
+        while idx >= 0 and m.string[idx].isalpha():
+            idx -= 1
+        apo_prefix = m.string[idx + 1 : start - 1]
+        if apo_prefix.lower() in _APOSTROPHE_SURNAME_PREFIXES:
+            return w
+
     low = w.lower()
     if low in _CONCAT_WHITELIST or len(low) < 3:
         return w
     known = _get_known_words()
+    dict_words = _get_dict_words()
+    has_dict = bool(dict_words)
 
     # Identical repeated-word check (stutter / glued identical word)
     if len(low) >= 6 and len(low) % 2 == 0:
@@ -466,7 +1001,7 @@ def _split_concat_token(m: re.Match) -> str:
                 return f"{w[:half]} {w[half:]}"
             return _format_split(w, half)
 
-    if low in known:
+    if _has_regular_inflection(low, known, include_derivational=True) or _is_dict_word(low):
         return w
 
     # Glued indefinite article "a" split (e.g. "aname" -> "a name", "aone" -> "a one")
@@ -480,6 +1015,10 @@ def _split_concat_token(m: re.Match) -> str:
             if not rem:
                 continue
             if len(rem) == 1 and rem not in ("a", "i"):
+                continue
+            if len(rem) == 2 and rem not in _VALID_2LETTER_WORDS:
+                continue
+            if not has_dict and p == "in" and len(rem) >= 6 and rem.endswith(_IN_ADJ_SUFFIXES):
                 continue
             if rem in known or rem in ("a", "i"):
                 return _format_split(w, len(p))
@@ -495,18 +1034,39 @@ def _split_concat_token(m: re.Match) -> str:
     if low not in known:
         for i in range(3, len(low) - 1):
             w1, w2 = low[:i], low[i:]
-            if len(w2) == 2 and w2 not in _VALID_2LETTER_WORDS:
+            is_out_of = (w1 == "out" and w2 == "of")
+            if len(w1) < 4 and len(w2) < 4 and not is_out_of:
                 continue
+            if len(w2) == 2 and (w2 not in _STEP3_2LETTER_W2 or (len(w1) < 4 and not is_out_of)):
+                continue
+            if w1 in _BOUND_CLASSICAL_PREFIXES or w2 in _TRULY_BOUND_SUFFIXES:
+                continue
+            if not has_dict:
+                if w1 in _WIN_PREP_PREFIXES and w2 not in _WIN_PREP_PHRASE_W2:
+                    continue
+                if w2 in _WIN_COMPOUND_TAILS and w1 not in _WIN_PHRASE_MODIFIERS_W1:
+                    continue
             if w1 in known and w2 in known:
                 return _format_split(w, i)
         # 3-word chain fallback (e.g. withoutnecessarilyexperiencing -> without necessarily experiencing)
-        if len(low) >= 9:
+        if len(low) >= 10:
             for i in range(3, len(low) - 5):
                 w1, rem = low[:i], low[i:]
-                if w1 not in known or rem in _CONCAT_WHITELIST:
+                if w1 not in known or w1 in _BOUND_CLASSICAL_PREFIXES or rem in _CONCAT_WHITELIST:
+                    continue
+                if _has_regular_inflection(rem, known, include_derivational=True) or (not has_dict and w1 in _WIN_PREP_PREFIXES):
                     continue
                 for j in range(3, len(rem) - 2):
                     w2a, w2b = rem[:j], rem[j:]
+                    if w2a in _BOUND_CLASSICAL_PREFIXES or w2b in _TRULY_BOUND_SUFFIXES:
+                        continue
+                    if not has_dict and (w2a in _WIN_PREP_PREFIXES or w2b in _WIN_COMPOUND_TAILS):
+                        continue
+                    if not (
+                        sum(1 for seg in (w1, w2a, w2b) if len(seg) >= 4) >= 2
+                        or (w1 in _FUNCTION_3LETTER_WORDS and w2a in _FUNCTION_3LETTER_WORDS and len(w2b) >= 4)
+                    ):
+                        continue
                     if w2a in known and w2b in known and (w2a + w2b) not in _CONCAT_WHITELIST:
                         return _format_split3(w, i, i + j)
 
@@ -866,6 +1426,7 @@ class TextFormatter:
 
         # Pre-warm concatenated word vocabulary so first live utterance incurs zero DB latency
         _get_known_words()
+        _get_dict_words()
 
     @staticmethod
     def de_duplicate_phrases(text: str) -> str:
@@ -1017,7 +1578,7 @@ class TextFormatter:
         """Detect and split concatenated common words (e.g. 'toraise' -> 'to raise')."""
         if not text:
             return ""
-        text = _APOSTROPHE_GLUED_PATTERN.sub(r"\1 \2", text)
+        text = _APOSTROPHE_GLUED_PATTERN.sub(_split_apostrophe_glued, text)
         return _CONCAT_WORD_PATTERN.sub(_split_concat_token, text)
 
     @classmethod
@@ -1177,6 +1738,31 @@ class TextFormatter:
             return text
         else:
             return text + "."
+
+
+def _domain_single_alpha_words() -> Set[str]:
+    """Return single-word alpha lowercase keys from Proper Nouns & Church Lexicon."""
+    keys: Set[str] = set()
+    mappings = [
+        TextFormatter.PROPER_NOUNS,
+        ChurchLexiconFormatter.CHURCH_TERMS,
+        ChurchLexiconFormatter.BOOKS_OF_BIBLE,
+    ]
+    try:
+        from .profiles import WAYPOINT_PROFILE_DATA
+        terms = WAYPOINT_PROFILE_DATA.get("terms")
+        if isinstance(terms, dict):
+            mappings.append(terms)
+    except Exception:
+        pass
+    for mapping in mappings:
+        for k in mapping:
+            if isinstance(k, str) and len(k) >= 3 and k.isalpha():
+                keys.add(k.lower())
+    return keys
+
+
+_CONCAT_WHITELIST.update(_domain_single_alpha_words())
 
 
 def is_hallucinated_or_leaked_text(text: str) -> bool:

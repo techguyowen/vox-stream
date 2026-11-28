@@ -231,22 +231,27 @@ function applyStyles(ov) {
     }
 }
 
+function applyLiveConfig(cfg) {
+    if (!cfg || typeof cfg !== "object") return;
+    if (cfg.overlay) {
+        applyStyles(cfg.overlay);
+    }
+    if (cfg.translation) {
+        if (cfg.translation.dual_subtitle_color) config.dual_subtitle_color = cfg.translation.dual_subtitle_color;
+        if (cfg.translation.dual_subtitle_scale) config.dual_subtitle_scale = parseFloat(cfg.translation.dual_subtitle_scale) || 0.85;
+        if (cfg.translation.dual_subtitle_format) config.dual_subtitle_format = cfg.translation.dual_subtitle_format;
+    }
+    if (cfg.bible) {
+        config.show_bible_on_stream = Boolean(cfg.bible.show_on_stream_overlay);
+    }
+}
+
 async function loadConfig() {
     try {
         const res = await fetch("/api/config");
         if (res.ok) {
             const data = await res.json();
-            if (data.overlay) {
-                applyStyles(data.overlay);
-            }
-            if (data.translation) {
-                if (data.translation.dual_subtitle_color) config.dual_subtitle_color = data.translation.dual_subtitle_color;
-                if (data.translation.dual_subtitle_scale) config.dual_subtitle_scale = parseFloat(data.translation.dual_subtitle_scale) || 0.85;
-                if (data.translation.dual_subtitle_format) config.dual_subtitle_format = data.translation.dual_subtitle_format;
-            }
-            if (data.bible) {
-                config.show_bible_on_stream = Boolean(data.bible.show_on_stream_overlay);
-            }
+            applyLiveConfig(data);
         }
     } catch (e) {
         console.warn("Could not load /api/config:", e);
@@ -562,6 +567,9 @@ function connectCaptionWebSocket() {
             } else if (data.type === "scripture_dismiss") {
                 dismissScriptureVerse();
                 return;
+            } else if ((data.type === "config_updated" || data.type === "config_update") && data.config) {
+                applyLiveConfig(data.config);
+                return;
             }
             handleCaption(data);
         } catch (e) {
@@ -575,7 +583,14 @@ function connectCaptionWebSocket() {
 let controlReconnectAttempts = 0;
 function connectControlWebSocket() {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/api/control/ws`;
+    const urlParams = new URLSearchParams(window.location.search);
+    const authParams = new URLSearchParams();
+    const apiKey = urlParams.get("api_key");
+    const pin = urlParams.get("pin");
+    if (apiKey) authParams.set("api_key", apiKey);
+    if (pin) authParams.set("pin", pin);
+    const querySuffix = authParams.toString() ? `?${authParams.toString()}` : "";
+    const wsUrl = `${protocol}//${window.location.host}/api/control/ws${querySuffix}`;
 
     controlWs = new WebSocket(wsUrl);
 
@@ -584,12 +599,7 @@ function connectControlWebSocket() {
         try {
             const msg = JSON.parse(event.data);
             if (msg.type === "config_updated" && msg.config) {
-                if (msg.config.overlay) {
-                    applyStyles(msg.config.overlay);
-                }
-                if (msg.config.bible) {
-                    config.show_bible_on_stream = Boolean(msg.config.bible.show_on_stream_overlay);
-                }
+                applyLiveConfig(msg.config);
             }
         } catch (e) {}
     };
@@ -600,5 +610,8 @@ function connectControlWebSocket() {
 window.addEventListener("DOMContentLoaded", async () => {
     await loadConfig();
     connectCaptionWebSocket();
-    connectControlWebSocket();
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get("api_key") || urlParams.get("pin")) {
+        connectControlWebSocket();
+    }
 });
