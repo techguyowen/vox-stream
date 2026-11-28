@@ -601,21 +601,27 @@ body {
     border: 1px solid rgba(255, 255, 255, 0.18) !important;
 }
 
-/* Wide screens (>= 1150px): Place dropdowns cleanly inline without wrapping */
+/* Wide screens (>= 1150px): Place dropdowns inline when space allows, wrap cleanly instead of overlapping action buttons */
 @media (min-width: 1150px) {
     .header-bar {
         flex-direction: row;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         padding: max(8px, env(safe-area-inset-top, 8px)) max(14px, env(safe-area-inset-right, 14px)) 8px max(14px, env(safe-area-inset-left, 14px));
-        gap: 10px;
+        gap: 6px 10px;
     }
     .header-main-row {
         width: auto;
         flex: 1 1 auto;
-        min-width: 0;
+        min-width: max-content;
         justify-content: space-between;
         gap: 10px;
+    }
+    #headerCustomTitle {
+        max-width: 220px;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
     .header-quick-actions {
         gap: 5px;
