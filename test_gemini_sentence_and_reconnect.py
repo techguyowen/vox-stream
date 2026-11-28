@@ -1540,9 +1540,8 @@ def test_v1_2_16_scripture_bridging_context_and_sermon_fixes():
     from obs_captioner.formatter import TextFormatter
     from obs_captioner.version import VERSION, VERSION_INFO
 
-    # 1. Version bump check
-    assert VERSION == "1.2.19"
-    assert VERSION_INFO == (1, 2, 19)
+    # 1. Version check
+    assert VERSION_INFO >= (1, 2, 19)
 
     # 2. BibleEngine: bridging phrases ("starting with verse 31", "beginning at verse 5")
     bible = BibleEngine()
@@ -1660,8 +1659,7 @@ def test_v1_2_18_regression():
     from obs_captioner.version import VERSION, VERSION_INFO
 
     # 1. Version check
-    assert VERSION == "1.2.19"
-    assert VERSION_INFO == (1, 2, 19)
+    assert VERSION_INFO >= (1, 2, 19)
 
     # 2. TextFormatter everyday compound word rejoining
     fmt = TextFormatter(auto_capitalization=True, auto_punctuation=True, church_mode=True)
@@ -1712,8 +1710,7 @@ def test_v1_2_19_proclaim_exempt_keywords_and_bible_chapter():
     from obs_captioner.version import VERSION, VERSION_INFO
 
     # 1. Version check
-    assert VERSION == "1.2.19"
-    assert VERSION_INFO == (1, 2, 19)
+    assert VERSION_INFO >= (1, 2, 19)
 
     # 2. classify_slide_as_lyrics with exempt_keywords
     # Slide with worship label but exempt keyword 'communion' in label

@@ -6,10 +6,10 @@ import re
 from typing import Tuple
 
 # Current application version
-VERSION = "1.2.19"
-VERSION_INFO = (1, 2, 19)
-RELEASE_DATE = "2026-11-01"
-CODENAME = "Proclaim Slide Exemption, ProPresenter Lifecycle Fix & Scrollable Chapter Lookup"
+VERSION = "1.3.0"
+VERSION_INFO = (1, 3, 0)
+RELEASE_DATE = "2026-11-28"
+CODENAME = "200-Client Broadcast Scaling, LAN Security Hardening & PWA Display Polish"
 
 
 def parse_version(v_str: str) -> Tuple[int, int, int]:

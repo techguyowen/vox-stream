@@ -4352,10 +4352,10 @@ class TestVersioningAndSemanticUpdater(unittest.TestCase):
 
         updater = UpdateManager()
 
-        # Mock urllib.request.urlopen returning version.json with version 1.3.0
+        next_minor = bump_version_string(VERSION, "minor")
         mock_resp = MagicMock()
         mock_resp.status = 200
-        mock_resp.read.return_value = b'{"version": "1.3.0"}'
+        mock_resp.read.return_value = f'{{"version": "{next_minor}"}}'.encode("utf-8")
         mock_resp.__enter__.return_value = mock_resp
 
         with patch("urllib.request.urlopen", return_value=mock_resp), \
@@ -4365,7 +4365,7 @@ class TestVersioningAndSemanticUpdater(unittest.TestCase):
 
             status = updater._sync_check_update()
             self.assertTrue(status["update_available"])
-            self.assertEqual(status["latest_version"], "1.3.0")
+            self.assertEqual(status["latest_version"], next_minor)
             self.assertEqual(status["update_type"], "minor")
             self.assertEqual(status["current_version"], VERSION)
 

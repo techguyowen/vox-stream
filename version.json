@@ -1,9 +1,9 @@
 {
-  "version": "1.2.19",
+  "version": "1.3.0",
   "major": 1,
-  "minor": 2,
-  "patch": 19,
-  "release_date": "2026-11-01",
-  "codename": "Proclaim Slide Exemption, ProPresenter Lifecycle Fix & Scrollable Chapter Lookup",
-  "notes": "Fixes dashboard settings save crash (UnboundLocalError), restores ProPresenter/Proclaim client stopping on disable, adds slide exemption keywords to prevent accidental worship muting, and introduces scrollable Bible chapter lookup API."
+  "minor": 3,
+  "patch": 0,
+  "release_date": "2026-11-28",
+  "codename": "200-Client Broadcast Scaling, LAN Security Hardening & PWA Display Polish",
+  "notes": "Replaces 5-second /display status polling with WebSocket push, fixes ServiceWorker idle auto-reload and headphone audio lockouts, separates history_id from utterance_id, hardens LAN/CORS/PIN auth boundaries, fixes formatter false splits, and prevents header controls from overlapping the clear button."
 }
