@@ -848,6 +848,12 @@ class GeminiLiveEngine(BaseSTTEngine):
         self._last_interim_change_mono: float = 0.0
         self._turn_spaced_pairs: set[Tuple[str, str]] = set()
         self._last_disconnect_finalized_text: str = ""
+        # Guard against re-emitting sentences finalized by the just-completed
+        # turn when the next interim/final in the same burst restates them
+        # (e.g. a same-message cumulative interim segmented after its final).
+        self._last_final_turn_prefix: str = ""
+        self._last_final_turn_sentences: List[str] = []
+        self._last_final_turn_mono: float = 0.0
         self._rotation_drain_event: Optional[asyncio.Event] = None
         self._rotation_in_progress: bool = False
         self._last_disconnect_mono: float = 0.0
@@ -1356,6 +1362,33 @@ class GeminiLiveEngine(BaseSTTEngine):
 
         return text
 
+    def _strip_last_final_turn_prefix(self, text: str, now_m: float) -> str:
+        """Strip sentences finalized by the immediately preceding turn (5s guard)."""
+        raw = (text or "").strip()
+        if not raw or not self._last_final_turn_prefix:
+            return raw
+        if self._last_final_turn_mono <= 0.0 or (now_m - self._last_final_turn_mono) > DISCONNECT_DEDUP_WINDOW_SEC:
+            self._last_final_turn_prefix = ""
+            self._last_final_turn_sentences = []
+            self._last_final_turn_mono = 0.0
+            return raw
+        remaining = _strip_finalized_prefix(raw, self._last_final_turn_prefix)
+        if remaining != raw:
+            return remaining
+        # Full-prefix strip missed (authoritative text only restates the tail
+        # sentence): strip finalized sentences one at a time from the start.
+        for _ in range(len(self._last_final_turn_sentences)):
+            stripped_one = False
+            for sent in self._last_final_turn_sentences:
+                nxt = _strip_finalized_prefix(remaining, sent)
+                if nxt != remaining:
+                    remaining = nxt
+                    stripped_one = True
+                    break
+            if not stripped_one or not remaining:
+                break
+        return remaining
+
     def _segment_streaming_event(
         self,
         text: str,
@@ -1380,6 +1413,9 @@ class GeminiLiveEngine(BaseSTTEngine):
 
         if not is_final:
             deduped_text = self._strip_disconnect_replay_prefix(text, now_m)
+            if not deduped_text:
+                return out
+            deduped_text = self._strip_last_final_turn_prefix(deduped_text, now_m)
             if not deduped_text:
                 return out
             remaining_text = self._strip_all_finalized_turn_prefixes(deduped_text)
@@ -1425,7 +1461,11 @@ class GeminiLiveEngine(BaseSTTEngine):
                 self._last_interim_change_mono = now_m
         else:
             deduped_text = self._strip_disconnect_replay_prefix(text, now_m)
+            if deduped_text:
+                deduped_text = self._strip_last_final_turn_prefix(deduped_text, now_m)
             remaining_text = self._strip_all_finalized_turn_prefixes(deduped_text) if deduped_text else ""
+            turn_prefix_before_reset = self._finalized_turn_prefix
+            turn_sentences_before_reset = list(self._finalized_turn_sentences)
             self._reset_turn_state()
             self._last_disconnect_finalized_text = ""
             self._last_disconnect_mono = 0.0
@@ -1433,6 +1473,15 @@ class GeminiLiveEngine(BaseSTTEngine):
                 return out
 
             parts = _split_final_paragraph(remaining_text, max_words=max_words)
+            # Remember everything this turn finalized so a following interim
+            # or replayed final in the same burst cannot re-emit it.
+            guard_prefix = " ".join(
+                p for p in (turn_prefix_before_reset.strip(), remaining_text.strip()) if p
+            ).strip()
+            if guard_prefix:
+                self._last_final_turn_prefix = guard_prefix
+                self._last_final_turn_sentences = turn_sentences_before_reset + list(parts)
+                self._last_final_turn_mono = now_m
             for idx, part in enumerate(parts):
                 out.append(
                     TranscriptEvent(
@@ -1731,6 +1780,12 @@ class GeminiLiveEngine(BaseSTTEngine):
                             continue
 
                         parts = _split_final_paragraph(stripped, max_words=max_words)
+                        if parts:
+                            # Guard the replacement socket against replaying
+                            # the trailing sentence drained here.
+                            self._last_final_turn_prefix = text.strip()
+                            self._last_final_turn_sentences = list(parts)
+                            self._last_final_turn_mono = time.monotonic()
                         for idx, part in enumerate(parts):
                             seg_ev = TranscriptEvent(
                                 text=part,

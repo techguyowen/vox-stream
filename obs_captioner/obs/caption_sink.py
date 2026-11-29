@@ -646,7 +646,10 @@ class CaptionSink:
         # (such as intro videos repeating A -> B -> A -> B) within the recency window.
         prev_final_time = self._last_final_time
         if event.is_final and clean_text:
-            normalized_final = re.sub(r"\s+", " ", clean_text).strip().casefold()
+            # Punctuation-insensitive key: an authoritative re-emission that
+            # only changes terminal punctuation ("." -> "!") is still the
+            # same finalized sentence, not new speech.
+            normalized_final = re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", clean_text)).strip().casefold()
             now_ts = time.time()
             is_dup = False
             if normalized_final:
@@ -1069,17 +1072,28 @@ class CaptionSink:
                         res = bible_engine.parse_and_lookup_first(clean_text)
                         if not res and len(self.history.entries) >= 2:
                             prev_text_only = self.history.entries[-2].text.strip()
-                            combined = f"{prev_text_only} {clean_text}"
-                            if bible_engine.extract_citations_from_text(combined) or bible_engine.parse_and_lookup_first(combined):
-                                lookup_text = combined
+                            # Only combine when the citation is split across
+                            # the boundary. If the previous sentence already
+                            # carried a complete verse citation, it already
+                            # triggered its own lookup; combining would just
+                            # re-broadcast that same verse for this sentence.
+                            prev_citations = bible_engine.extract_citations_from_text(prev_text_only)
+                            prev_has_complete = any(vs is not None for _, _, vs, _ in prev_citations)
+                            if not prev_has_complete:
+                                combined = f"{prev_text_only} {clean_text}"
+                                if bible_engine.extract_citations_from_text(combined) or bible_engine.parse_and_lookup_first(combined):
+                                    lookup_text = combined
                     elif len(self.history.entries) >= 2:
                         try:
                             from ..bible_engine import BibleEngine
                             if not BibleEngine.extract_citations_from_text(clean_text):
                                 prev_text_only = self.history.entries[-2].text.strip()
-                                combined = f"{prev_text_only} {clean_text}"
-                                if BibleEngine.extract_citations_from_text(combined):
-                                    lookup_text = combined
+                                prev_citations = BibleEngine.extract_citations_from_text(prev_text_only)
+                                prev_has_complete = any(vs is not None for _, _, vs, _ in prev_citations)
+                                if not prev_has_complete:
+                                    combined = f"{prev_text_only} {clean_text}"
+                                    if BibleEngine.extract_citations_from_text(combined):
+                                        lookup_text = combined
                         except Exception:
                             pass
                     asyncio.create_task(self.web_server.trigger_scripture_lookup(lookup_text))

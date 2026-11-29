@@ -2414,5 +2414,168 @@ class TestMusicAnnotationsImport(unittest.TestCase):
         self.assertEqual(proc.stdout.strip(), "OK")
 
 
+class TestFinalizedSentenceReturnAndScriptureRepeat(unittest.IsolatedAsyncioTestCase):
+    """Regression: finalized sentences returning + scripture lookup repeating.
+
+    Root causes covered:
+    - Gemini: a same-message cumulative interim segmented *after* its
+      ``inputTranscription`` final re-emitted the finalized sentence, because
+      the final branch reset the turn prefix before the interim was stripped.
+    - CaptionSink: a delayed authoritative re-emission differing only in
+      terminal punctuation bypassed the exact-match recency dedup (history
+      guard only covered <0.75s), so the sentence was recorded/broadcast again.
+    - Scripture: (a) the sink combined the previous sentence into the lookup
+      even when that sentence already carried a complete citation, and
+      (b) ``trigger_scripture_lookup`` rebroadcast the same verse on every
+      trigger with no dedup, so extensions/duplicates kept reshowing the card.
+    """
+
+    def _sink(self, bible=False):
+        cfg = AppConfig()
+        cfg.overlay.auto_hide_seconds = 0
+        cfg.translation.enabled = False
+        cfg.bible.enabled = bible
+        if bible:
+            cfg.bible.display_mode = "auto"
+        sink = CaptionSink(cfg)
+        mock_web = MagicMock()
+        mock_web.broadcast_caption = AsyncMock()
+        mock_web.trigger_scripture_lookup = AsyncMock()
+        from obs_captioner.bible_engine import BibleEngine
+
+        mock_web.bible_engine = BibleEngine()
+        sink.web_server = mock_web
+        return sink, mock_web
+
+    @staticmethod
+    def _age_finals(sink, seconds):
+        import collections
+
+        sink._recent_finals = collections.deque(
+            [(t, ts - seconds) for t, ts in sink._recent_finals], maxlen=10
+        )
+        sink._last_final_time -= seconds
+        for entry in sink.history.entries:
+            entry.end_time -= seconds
+
+    async def test_punctuation_variant_duplicate_final_after_1s_is_suppressed(self):
+        sink, mock_web = self._sink()
+        await sink.handle_transcript(TranscriptEvent(text="Praise the Lord", is_final=False))
+        await sink.handle_transcript(TranscriptEvent(text="Praise the Lord.", is_final=True))
+        self.assertEqual(len(sink.history.entries), 1)
+        # Authoritative re-emission 1.2s later, only punctuation changed.
+        self._age_finals(sink, 1.2)
+        await sink.handle_transcript(TranscriptEvent(text="Praise the Lord!", is_final=True))
+        self.assertEqual(len(sink.history.entries), 1)
+        finals = [
+            c[0][0]
+            for c in mock_web.broadcast_caption.call_args_list
+            if c[0][0].get("is_final") and (c[0][0].get("text") or "").strip()
+        ]
+        self.assertEqual(len(finals), 1)
+
+    async def test_same_message_final_then_cumulative_interim_does_not_reemit(self):
+        engine = GeminiLiveEngine(AppConfig())
+        data = {
+            "serverContent": {
+                "inputTranscription": {"text": "The Lord is my shepherd today friend."},
+                "interimInputTranscription": {
+                    "text": "The Lord is my shepherd today friend. I shall not want at all."
+                },
+            }
+        }
+        parsed = engine.parse_server_message(data)
+        # Parse contract is unchanged: extending interim is kept whole.
+        self.assertEqual(
+            parsed,
+            [
+                ("The Lord is my shepherd today friend.", True),
+                ("The Lord is my shepherd today friend. I shall not want at all.", False),
+            ],
+        )
+        emitted = []
+        for text, is_final, _tr in parsed:
+            emitted.extend(
+                engine._segment_streaming_event(text, is_final=is_final, mono_now=100.0)
+            )
+        finals = [e.text for e in emitted if e.is_final]
+        interims = [e.text for e in emitted if not e.is_final]
+        self.assertEqual(finals, ["The Lord is my shepherd today friend."])
+        self.assertEqual(interims, ["I shall not want at all."])
+        # A replayed final of the just-completed turn is also dropped.
+        replay = engine._segment_streaming_event(
+            "The Lord is my shepherd today friend.", is_final=True, mono_now=101.0
+        )
+        self.assertEqual(replay, [])
+
+    async def test_unrelated_sentence_after_citation_does_not_retrigger_it(self):
+        sink, mock_web = self._sink(bible=True)
+        await sink.handle_transcript(
+            TranscriptEvent(text="Turn to John 3:16 in your Bibles.", is_final=True)
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(mock_web.trigger_scripture_lookup.call_count, 1)
+        self.assertEqual(
+            mock_web.trigger_scripture_lookup.call_args[0][0],
+            "Turn to John 3:16 in your Bibles.",
+        )
+        mock_web.trigger_scripture_lookup.reset_mock()
+        await sink.handle_transcript(
+            TranscriptEvent(text="It says God so loved the world.", is_final=True)
+        )
+        await asyncio.sleep(0)
+        # The following sentence triggers only with its own text (no verse),
+        # never with the combined text that would resurface John 3:16.
+        self.assertEqual(mock_web.trigger_scripture_lookup.call_count, 1)
+        self.assertEqual(
+            mock_web.trigger_scripture_lookup.call_args[0][0],
+            "It says God so loved the world.",
+        )
+
+    async def test_split_citation_across_sentences_still_uses_combined_text(self):
+        sink, mock_web = self._sink(bible=True)
+        await sink.handle_transcript(
+            TranscriptEvent(
+                text="Hear the word of the Lord of Jesus from Luke's Gospel.",
+                is_final=True,
+            )
+        )
+        await sink.handle_transcript(TranscriptEvent(text="Chapter 15.", is_final=True))
+        await asyncio.sleep(0)
+        self.assertGreaterEqual(mock_web.trigger_scripture_lookup.call_count, 1)
+        last_lookup = mock_web.trigger_scripture_lookup.call_args[0][0]
+        self.assertIn("Luke's Gospel", last_lookup)
+        self.assertIn("Chapter 15", last_lookup)
+
+    async def test_server_auto_lookup_dedupes_same_citation_but_not_manual(self):
+        from obs_captioner.web.server import WebOverlayServer
+
+        cfg = AppConfig()
+        cfg.translation.enable_disk_cache = False
+        cfg.bible.enabled = True
+        server = WebOverlayServer(cfg)
+        broadcasts = []
+
+        async def capture(res, duration_seconds=14.0):
+            broadcasts.append(res.citation)
+
+        server.broadcast_scripture = capture
+        try:
+            await server.trigger_scripture_lookup("Turn to John 3:16 in your Bibles.")
+            await server.trigger_scripture_lookup("Turn to John 3:16 in your Bibles.")
+            await server.trigger_scripture_lookup("It says in John 3:16 that God loved.")
+            self.assertEqual(broadcasts, ["John 3:16"])
+            # A different citation still shows.
+            await server.trigger_scripture_lookup("Turn to Romans 8:28 in your Bibles.")
+            self.assertEqual(broadcasts, ["John 3:16", "Romans 8:28"])
+            # Manual broadcast bypasses the auto-lookup dedup entirely.
+            res = server.bible_engine.parse_and_lookup_first("John 3:16")
+            self.assertIsNotNone(res)
+            await server.broadcast_scripture(res)
+            self.assertEqual(broadcasts, ["John 3:16", "Romans 8:28", "John 3:16"])
+        finally:
+            await server.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

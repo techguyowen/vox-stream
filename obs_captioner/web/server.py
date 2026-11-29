@@ -285,6 +285,13 @@ class WebOverlayServer:
         self.summary_engine = SermonSummaryEngine(getattr(self.config, "summary", None), self.history, app_config=self.config)
         self.propresenter_client = None
         self._last_scripture = None
+        # Auto-lookup dedup: the same citation auto-triggered again shortly
+        # after it was shown (duplicate finals, extension updates, following
+        # sentences) must not keep re-broadcasting the same verse card.
+        # Manual displays via broadcast_scripture bypass this guard.
+        self._last_auto_scripture_key: Optional[str] = None
+        self._last_auto_scripture_at: float = 0.0
+        self._auto_scripture_dedup_window_sec: float = 45.0
         # Rolling snapshot of recent final caption payloads, replayed to newly
         # connected /ws clients so refreshed views aren't blank until the next utterance.
         self._recent_finals: list = []
@@ -3966,6 +3973,18 @@ class WebOverlayServer:
         version = getattr(self.config.bible, "default_version", "bsb")
         res = self.bible_engine.parse_and_lookup_first(text, version=version)
         if res:
+            dedup_key = f"{res.citation}|{res.version}".casefold()
+            now_mono = time.monotonic()
+            window = float(getattr(self, "_auto_scripture_dedup_window_sec", 45.0) or 0.0)
+            if (
+                window > 0
+                and getattr(self, "_last_auto_scripture_key", None) == dedup_key
+                and (now_mono - float(getattr(self, "_last_auto_scripture_at", 0.0) or 0.0)) < window
+            ):
+                logger.info(f"📖 [BIBLE AUTO-LOOKUP] Duplicate {res.citation} [{res.version}] suppressed within {window:.0f}s window.")
+                return
+            self._last_auto_scripture_key = dedup_key
+            self._last_auto_scripture_at = now_mono
             logger.info(f"📖 [BIBLE AUTO-LOOKUP] Found {res.citation} [{res.version}]: {res.text[:60]}...")
             await self.broadcast_scripture(res, duration_seconds=getattr(self.config.bible, "display_duration_seconds", 14.0))
 
