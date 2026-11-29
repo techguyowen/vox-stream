@@ -32,6 +32,7 @@ function processPendingQueue() {
     }
 
     renderFinalLines(false);
+    interimLineEl.innerHTML = "";
     showBox();
 
     // If more items remain in queue, pace them smoothly, draining faster
@@ -334,7 +335,7 @@ function hideBoxNow(force = false) {
 }
 
 function renderFinalLines(activeInterim = false) {
-    const maxFinal = config.max_lines;
+    const maxFinal = activeInterim ? Math.max(0, config.max_lines - 1) : config.max_lines;
     const linesToDisplay = finalLines.slice(Math.max(0, finalLines.length - maxFinal));
 
     finalLinesEl.innerHTML = linesToDisplay

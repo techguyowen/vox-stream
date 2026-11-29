@@ -1712,11 +1712,11 @@ const assert = require('assert');
     assert(finalLinesEl.innerHTML.includes('Second line.'), 'should show Second line. after 2 finals');
 
     ws.onmessage({ data: JSON.stringify({ seq: 3, utterance_id: 3, is_final: false, text: 'Third partial' }) });
-    assert(finalLinesEl.innerHTML.includes('First line.'), 'must keep First line. while interim is active');
+    assert(!finalLinesEl.innerHTML.includes('First line.'), 'must shift First line. out while interim is active');
     assert(finalLinesEl.innerHTML.includes('Second line.'), 'must keep Second line. while interim is active');
 
     ws.onmessage({ data: JSON.stringify({ seq: 4, utterance_id: 3, is_final: false, text: '' }) });
-    assert(finalLinesEl.innerHTML.includes('First line.'), 'must keep First line. after empty interim');
+    assert(finalLinesEl.innerHTML.includes('First line.'), 'must restore First line. after empty interim');
     assert(finalLinesEl.innerHTML.includes('Second line.'), 'must keep Second line. after empty interim');
   }
 
@@ -1759,9 +1759,10 @@ const assert = require('assert');
     env.run('processPendingQueue()');
 
     assert.strictEqual(env.run('pendingFinalQueue.length'), 0, 'queued final should be drained');
-    assert(
-      stripTags(interimLineEl.innerHTML).includes('Fourth partial'),
-      'processPendingQueue() must not wipe live #interim-line'
+    assert.strictEqual(
+      stripTags(interimLineEl.innerHTML),
+      '',
+      'processPendingQueue() clears #interim-line when queued final renders'
     );
   }
 
