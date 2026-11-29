@@ -1677,6 +1677,101 @@ const assert = require('assert');
         self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         self.assertIn("FIX2-FIX3-OVERLAY-DASHBOARD-PASSED", proc.stdout)
 
+    def test_overlay_preserves_final_lines_and_live_interim_in_vm(self):
+        driver = _COMMON_VM_HARNESS + r"""
+const assert = require('assert');
+
+(async () => {
+  // Case A: max_lines: 2, two finals arrive, then an interim arrives, then an empty interim arrives.
+  // #final-lines must keep both "First line." and "Second line." throughout.
+  {
+    const env = createDisplayEnv({ search: '' });
+    env.setFetchHandler(async (url) => {
+      if (url === '/api/config') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            overlay: { max_lines: 2, min_display_seconds: 0 },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    env.loadScripts(['overlay.js']);
+    for (const fn of (env.windowListeners.DOMContentLoaded || [])) {
+      await fn();
+    }
+
+    const ws = env.wsInstances[0];
+    const finalLinesEl = env.documentMock.getElementById('final-lines');
+
+    ws.onmessage({ data: JSON.stringify({ seq: 1, utterance_id: 1, is_final: true, text: 'First line.' }) });
+    ws.onmessage({ data: JSON.stringify({ seq: 2, utterance_id: 2, is_final: true, text: 'Second line.' }) });
+    assert(finalLinesEl.innerHTML.includes('First line.'), 'should show First line. after 2 finals');
+    assert(finalLinesEl.innerHTML.includes('Second line.'), 'should show Second line. after 2 finals');
+
+    ws.onmessage({ data: JSON.stringify({ seq: 3, utterance_id: 3, is_final: false, text: 'Third partial' }) });
+    assert(finalLinesEl.innerHTML.includes('First line.'), 'must keep First line. while interim is active');
+    assert(finalLinesEl.innerHTML.includes('Second line.'), 'must keep Second line. while interim is active');
+
+    ws.onmessage({ data: JSON.stringify({ seq: 4, utterance_id: 3, is_final: false, text: '' }) });
+    assert(finalLinesEl.innerHTML.includes('First line.'), 'must keep First line. after empty interim');
+    assert(finalLinesEl.innerHTML.includes('Second line.'), 'must keep Second line. after empty interim');
+  }
+
+  // Case B: max_lines: 2, min_display_seconds: 3.5, two finals arrive, a third final queues in
+  // pendingFinalQueue, then a new utterance interim arrives ("Fourth partial"), then processPendingQueue() runs.
+  // #interim-line must still contain "Fourth partial".
+  {
+    const env = createDisplayEnv({ search: '' });
+    env.setFetchHandler(async (url) => {
+      if (url === '/api/config') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            overlay: { max_lines: 2, min_display_seconds: 3.5 },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    env.loadScripts(['overlay.js']);
+    for (const fn of (env.windowListeners.DOMContentLoaded || [])) {
+      await fn();
+    }
+
+    const ws = env.wsInstances[0];
+    const interimLineEl = env.documentMock.getElementById('interim-line');
+
+    ws.onmessage({ data: JSON.stringify({ seq: 1, utterance_id: 1, is_final: true, text: 'First line.' }) });
+    ws.onmessage({ data: JSON.stringify({ seq: 2, utterance_id: 2, is_final: true, text: 'Second line.' }) });
+    ws.onmessage({ data: JSON.stringify({ seq: 3, utterance_id: 3, is_final: true, text: 'Third line.' }) });
+    assert.strictEqual(env.run('pendingFinalQueue.length'), 1, 'third final should queue in pendingFinalQueue');
+
+    ws.onmessage({ data: JSON.stringify({ seq: 4, utterance_id: 4, is_final: false, text: 'Fourth partial' }) });
+    const stripTags = (s) => String(s || '').replace(/<[^>]+>/g, '');
+    assert(stripTags(interimLineEl.innerHTML).includes('Fourth partial'), 'interim should render Fourth partial');
+
+    // Age the oldest displayed line past min_display_seconds so processPendingQueue() pops the queued final
+    env.run('finalLines[0].displayedAt = Date.now() - 4000');
+    env.run('processPendingQueue()');
+
+    assert.strictEqual(env.run('pendingFinalQueue.length'), 0, 'queued final should be drained');
+    assert(
+      stripTags(interimLineEl.innerHTML).includes('Fourth partial'),
+      'processPendingQueue() must not wipe live #interim-line'
+    );
+  }
+
+  console.log('OVERLAY-PRESERVES-LINES-AND-INTERIM-PASSED');
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+"""
+        proc = _run_node_vm(driver)
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("OVERLAY-PRESERVES-LINES-AND-INTERIM-PASSED", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
