@@ -811,6 +811,49 @@ def _split_final_paragraph(text: str, max_words: int = 24) -> List[str]:
     return [p for p in final_parts if p]
 
 
+def _filter_skipped_session_parts(
+    parts: List[str],
+    later_sentence_tokens: List[List[str]],
+) -> List[str]:
+    """Drop finalized caption parts already emitted later in the session when middle sentences were skipped."""
+    if not parts or not later_sentence_tokens:
+        return parts
+    later_joined = " ".join(" ".join(sw) for sw in later_sentence_tokens if sw)
+    if not later_joined:
+        return parts
+    later_padded = f" {later_joined} "
+    later_sets = [set(sw) for sw in later_sentence_tokens if sw]
+
+    def _is_skipped(pw: List[str]) -> bool:
+        if len(pw) >= 4:
+            joined_pw = " ".join(pw)
+            if f" {joined_pw} " in later_padded:
+                return True
+            if len(pw) >= 6 and any(sum(1 for w in pw if w in ls) / len(pw) >= 0.85 for ls in later_sets):
+                return True
+        elif 2 <= len(pw) < 4 and f" {' '.join(pw)} " in later_padded:
+            return True
+        return False
+
+    kept: List[str] = []
+    for part in parts:
+        sub_done, sub_rem = _split_completed_sentences(part, max_words=80, require_trailing_words=1)
+        sub_parts = sub_done + ([sub_rem] if sub_rem else [])
+        if not sub_parts:
+            continue
+        kept_subs = [
+            sp for sp in sub_parts
+            if not _is_skipped([_norm_word(w) for w in sp.split() if _norm_word(w)])
+        ]
+        if not kept_subs:
+            continue
+        if len(kept_subs) == len(sub_parts):
+            kept.append(part)
+        else:
+            kept.append(" ".join(kept_subs).strip())
+    return kept
+
+
 class GeminiLiveEngine(BaseSTTEngine):
     """Real-time streaming speech transcription using Gemini 3.5 Transcribe Live."""
 
@@ -857,6 +900,16 @@ class GeminiLiveEngine(BaseSTTEngine):
         self._rotation_drain_event: Optional[asyncio.Event] = None
         self._rotation_in_progress: bool = False
         self._last_disconnect_mono: float = 0.0
+        # Session-cumulative finalized prefix tracking. gemini-3.5-transcribe-live
+        # sends session-cumulative inputTranscription checkpoints across
+        # generationComplete boundaries, so per-turn state alone re-emits old
+        # sentences once the 5s guard expires. Reset only on new WebSocket
+        # connection / rotation / stop, never on turn reset.
+        self._session_finalized_prefix: str = ""
+        self._session_finalized_tokens: List[str] = []
+        self._session_finalized_sentences: List[str] = []
+        self._session_finalized_sentence_tokens: List[List[str]] = []
+        self._session_has_prior_turn: bool = False
 
         # Client-side VAD for zero-latency Hybrid VAD turn finalization
         self.vad = VoiceActivityDetector(
@@ -1300,12 +1353,159 @@ class GeminiLiveEngine(BaseSTTEngine):
 
     def _reset_turn_state(self) -> None:
         """Reset per-turn prefix tracking and interim state."""
+        if self._session_finalized_tokens:
+            self._session_has_prior_turn = True
         self._finalized_turn_prefix = ""
         self._finalized_turn_words = []
         self._finalized_turn_sentences = []
         self._latest_interim_text = None
         self._last_interim_change_mono = 0.0
         self._turn_spaced_pairs = set()
+
+    def _reset_session_prefix_state(self) -> None:
+        """Clear session-cumulative finalized prefix tracking (new WebSocket connection)."""
+        self._session_finalized_prefix = ""
+        self._session_finalized_tokens = []
+        self._session_finalized_sentences = []
+        self._session_finalized_sentence_tokens = []
+        self._session_has_prior_turn = False
+
+    def _append_session_prefix(self, segment: str) -> None:
+        """Append a finalized segment to the session-cumulative prefix tracking."""
+        seg = (segment or "").strip()
+        if not seg:
+            return
+        if self._session_finalized_prefix:
+            self._session_finalized_prefix = f"{self._session_finalized_prefix} {seg}"
+        else:
+            self._session_finalized_prefix = seg
+        st = [_norm_word(w) for w in seg.split() if _norm_word(w)]
+        if st:
+            self._session_finalized_sentences.append(seg)
+            self._session_finalized_sentence_tokens.append(st)
+            self._session_finalized_tokens.extend(st)
+
+    def _strip_anchored_session_prefix(self, text: str) -> Tuple[str, int]:
+        """Strip the session-cumulative finalized prefix from a checkpoint.
+
+        Anchored at index 0 only: never scans for mid-text substring matches,
+        which would falsely swallow repeated phrases in long sessions. Walks
+        cumulative sentence boundaries in lockstep so lagging checkpoints
+        (n_text < n_sess) still strip cleanly and skipped middle interim
+        sentences can be identified by the caller.
+        """
+        sess_tokens = self._session_finalized_tokens
+        n_sess = len(sess_tokens)
+        raw = (text or "").strip()
+        if n_sess < 4 or not raw:
+            return raw, -1
+        matches = [m for m in re.finditer(r"\S+", raw) if _norm_word(m.group(0))]
+        tokens = [_norm_word(m.group(0)) for m in matches]
+        n_text = len(tokens)
+        if n_text == 0:
+            return raw, -1
+
+        head_text = tokens[: min(12, n_text)]
+        head_sess = set(sess_tokens[: min(14, n_sess)])
+        if sum(1 for w in head_text if w in head_sess) / len(head_text) < 0.5:
+            return raw, -1
+
+        from collections import Counter
+
+        sent_tokens_list = self._session_finalized_sentence_tokens or [sess_tokens]
+        cum_sess: Counter = Counter()
+        cum_text: Counter = Counter()
+        common = 0
+        text_idx = 0
+        b_end = 0
+        drift = 0
+        best_cut = 0
+        best_sent_idx = -1
+
+        for s_idx, st in enumerate(sent_tokens_list):
+            for w in st:
+                prev_s = cum_sess[w]
+                cum_sess[w] = prev_s + 1
+                if prev_s < cum_text[w]:
+                    common += 1
+            b_end += len(st)
+
+            est_k = min(n_text, b_end + drift)
+            tol = max(4, len(st) + abs(drift) + 4)
+            k_lo = max(1, b_end + drift - tol)
+            k_hi = min(n_text, b_end + drift + tol)
+            if k_lo > n_text:
+                break
+            search_lo = max(best_cut + 1, k_lo)
+            if search_lo > k_hi:
+                continue
+
+            chosen_k: Optional[int] = None
+            tail_bonus = 0.0
+            if len(st) >= 2:
+                t2_0, t2_1 = st[-2], st[-1]
+                best_dist: Optional[int] = None
+                for k in range(max(2, search_lo), k_hi + 1):
+                    if tokens[k - 2] == t2_0 and tokens[k - 1] == t2_1:
+                        dist = abs(k - est_k)
+                        if best_dist is None or dist < best_dist:
+                            best_dist = dist
+                            chosen_k = k
+                if chosen_k is not None:
+                    tail_bonus = 0.15
+
+            if chosen_k is None and st:
+                t1 = st[-1]
+                best_dist = None
+                for k in range(search_lo, k_hi + 1):
+                    if tokens[k - 1] == t1:
+                        dist = abs(k - est_k)
+                        if best_dist is None or dist < best_dist:
+                            best_dist = dist
+                            chosen_k = k
+                if chosen_k is not None:
+                    tail_bonus = 0.05
+
+            if chosen_k is None:
+                continue
+
+            while text_idx < chosen_k:
+                w = tokens[text_idx]
+                prev_t = cum_text[w]
+                cum_text[w] = prev_t + 1
+                if prev_t < cum_sess[w]:
+                    common += 1
+                text_idx += 1
+            while text_idx > chosen_k:
+                text_idx -= 1
+                w = tokens[text_idx]
+                cur_t = cum_text[w]
+                cum_text[w] = cur_t - 1
+                if cur_t <= cum_sess[w]:
+                    common -= 1
+
+            score = common / max(b_end, chosen_k)
+            if score + tail_bonus >= 0.78 and score >= 0.68:
+                best_cut = chosen_k
+                best_sent_idx = s_idx
+                drift = chosen_k - b_end
+
+        if best_cut <= 0:
+            return raw, -1
+        if best_cut >= n_text:
+            return "", best_sent_idx
+
+        rem = re.sub(r"^[\s.,;!?:\"')\]—\-]+", "", raw[matches[best_cut - 1].end():]).strip()
+        rem_words = rem.split()
+        last_matched_tok = sent_tokens_list[best_sent_idx][-1]
+        if (
+            rem_words
+            and last_matched_tok
+            and _norm_word(rem_words[0]) == last_matched_tok
+            and (len(rem_words) <= 2 or rem_words[0].rstrip("\"'”’)]").endswith((".", "!", "?")))
+        ):
+            rem = " ".join(rem_words[1:]).strip()
+        return rem, best_sent_idx
 
     def _append_finalized_prefix(self, segment: str) -> None:
         """Append a newly finalized sentence segment to the current turn's finalized prefix."""
@@ -1318,6 +1518,7 @@ class GeminiLiveEngine(BaseSTTEngine):
             self._finalized_turn_prefix = seg
         self._finalized_turn_words = self._finalized_turn_prefix.split()
         self._finalized_turn_sentences.append(seg)
+        self._append_session_prefix(seg)
 
     def _strip_all_finalized_turn_prefixes(self, text: str) -> str:
         """Strip full finalized turn prefix and any cleaned stutter variants if the full prefix was rewritten."""
@@ -1461,9 +1662,21 @@ class GeminiLiveEngine(BaseSTTEngine):
                 self._last_interim_change_mono = now_m
         else:
             deduped_text = self._strip_disconnect_replay_prefix(text, now_m)
-            if deduped_text:
+            skipped_filter_start: Optional[int] = None
+            if not deduped_text:
+                remaining_text = ""
+            elif self._session_has_prior_turn:
+                stripped, matched_sent_idx = self._strip_anchored_session_prefix(deduped_text)
+                if matched_sent_idx >= 0:
+                    remaining_text = self._strip_last_final_turn_prefix(stripped, now_m) if stripped else ""
+                    if matched_sent_idx >= 1:
+                        skipped_filter_start = matched_sent_idx + 1
+                else:
+                    deduped_text = self._strip_last_final_turn_prefix(deduped_text, now_m)
+                    remaining_text = self._strip_all_finalized_turn_prefixes(deduped_text) if deduped_text else ""
+            else:
                 deduped_text = self._strip_last_final_turn_prefix(deduped_text, now_m)
-            remaining_text = self._strip_all_finalized_turn_prefixes(deduped_text) if deduped_text else ""
+                remaining_text = self._strip_all_finalized_turn_prefixes(deduped_text) if deduped_text else ""
             turn_prefix_before_reset = self._finalized_turn_prefix
             turn_sentences_before_reset = list(self._finalized_turn_sentences)
             self._reset_turn_state()
@@ -1473,10 +1686,19 @@ class GeminiLiveEngine(BaseSTTEngine):
                 return out
 
             parts = _split_final_paragraph(remaining_text, max_words=max_words)
+            if skipped_filter_start is not None:
+                parts = _filter_skipped_session_parts(
+                    parts, self._session_finalized_sentence_tokens[skipped_filter_start:]
+                )
+                if not parts:
+                    return out
+            for part in parts:
+                self._append_session_prefix(part)
             # Remember everything this turn finalized so a following interim
             # or replayed final in the same burst cannot re-emit it.
+            parts_text = " ".join(parts).strip() if skipped_filter_start is not None else remaining_text.strip()
             guard_prefix = " ".join(
-                p for p in (turn_prefix_before_reset.strip(), remaining_text.strip()) if p
+                p for p in (turn_prefix_before_reset.strip(), parts_text) if p
             ).strip()
             if guard_prefix:
                 self._last_final_turn_prefix = guard_prefix
@@ -2344,6 +2566,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                     self.session_start_monotonic = session_start_time
                     self._go_away_received = False
                     self._reset_turn_state()
+                    self._reset_session_prefix_state()
                     self.current_ping_ms = handshake_ms
                     if self.on_ping:
                         try:
@@ -2625,6 +2848,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                                             self._go_away_received = False
 
                                             self._reset_turn_state()
+                                            self._reset_session_prefix_state()
                                             # 3. Cancel receive_loop(old_ws) so _drain_and_close is the sole reader
                                             old_recv_subtask = current_recv_subtask
                                             switch_receiver(new_ws)
@@ -2932,6 +3156,7 @@ class GeminiLiveEngine(BaseSTTEngine):
             except Exception:
                 pass
         self._active_session = None
+        self._reset_session_prefix_state()
         logger.info("Gemini 3.5 Transcribe Live engine stopped.")
 
     def trim_memory(self) -> None:

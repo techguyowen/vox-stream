@@ -21,7 +21,7 @@ import aiohttp
 from obs_captioner.audio_capture import AudioCapture
 from obs_captioner.config import AppConfig, AudioConfig, TranslationConfig
 from obs_captioner.engines.base import TranscriptEvent
-from obs_captioner.engines.gemini_live import GeminiLiveEngine
+from obs_captioner.engines.gemini_live import DISCONNECT_DEDUP_WINDOW_SEC, GeminiLiveEngine
 from obs_captioner.formatter import TextFormatter, _get_known_words
 from obs_captioner.history import HistoryEntry, TranscriptHistory
 from obs_captioner.obs.caption_sink import CaptionSink
@@ -2575,6 +2575,274 @@ class TestFinalizedSentenceReturnAndScriptureRepeat(unittest.IsolatedAsyncioTest
             self.assertEqual(broadcasts, ["John 3:16", "Romans 8:28", "John 3:16"])
         finally:
             await server.stop()
+
+
+class TestGeminiLiveSessionCumulativeCheckpoints(unittest.IsolatedAsyncioTestCase):
+    """Regression: session-cumulative inputTranscription checkpoints re-emit old sentences.
+
+    On gemini-3.5-transcribe-live the server periodically sends cumulative
+    ``inputTranscription`` checkpoints (session-cumulative from t=0 of the
+    active WebSocket) followed by ``generationComplete``. The per-turn prefix
+    resets on every final and the 5s last-turn guard expires, so without
+    session-scoped tracking every checkpoint past the dedup window re-emits
+    all previously finalized sentences in bulk.
+    """
+
+    S1 = "We put our hope in Godself completely today."
+    S1_REVISED = "We put our hope in God itself completely today."
+    S2 = "The pastor opened the scripture reading slowly."
+    S3 = "Everyone listened quietly while the choir sang softly."
+    S4 = "Then the congregation stood together in prayer."
+    S5 = "A gentle silence filled the sanctuary afterward."
+    S6 = "The message spoke about grace and forgiveness."
+    S7 = "Afterward we shared bread with our neighbors in the fellowship hall together."
+    S8 = "The benediction closed the morning worship service with a final hymn of praise."
+
+    def test_cumulative_checkpoints_past_dedup_window_emit_only_new(self):
+        engine = GeminiLiveEngine(AppConfig())
+        gap = DISCONNECT_DEDUP_WINDOW_SEC + 6.0  # >10s, past the 5s guard
+        t0 = 100.0
+
+        # t=21s analogue: interims already finalized S1..S5 sentence-by-sentence.
+        ev = engine._segment_streaming_event(
+            " ".join([self.S1, self.S2, self.S3, self.S4, self.S5])
+            + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0,
+        )
+        self.assertEqual(
+            [e.text for e in ev if e.is_final],
+            [self.S1, self.S2, self.S3, self.S4, self.S5],
+        )
+
+        # Cumulative checkpoint with nothing new: remaining_text == "" path that
+        # returns before setting _last_final_turn_prefix.
+        ev = engine._segment_streaming_event(
+            " ".join([self.S1, self.S2, self.S3, self.S4, self.S5]),
+            is_final=True,
+            mono_now=t0 + 1.0,
+        )
+        self.assertEqual(ev, [])
+        self.assertEqual(engine._finalized_turn_prefix, "")
+        self.assertEqual(engine._last_final_turn_prefix, "")
+        self.assertGreaterEqual(len(engine._session_finalized_tokens), 4)
+
+        # S6 finalized via interim splitting in the next turn.
+        ev = engine._segment_streaming_event(
+            self.S6 + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0 + 2.0,
+        )
+        self.assertEqual([e.text for e in ev if e.is_final], [self.S6])
+
+        # t=31s analogue: cumulative checkpoint >10s later with an early-token
+        # ASR revision ("Godself" -> "God itself"). Only S7/S8 may be emitted.
+        ev = engine._segment_streaming_event(
+            " ".join(
+                [
+                    self.S1_REVISED,
+                    self.S2,
+                    self.S3,
+                    self.S4,
+                    self.S5,
+                    self.S6,
+                    self.S7,
+                    self.S8,
+                ]
+            ),
+            is_final=True,
+            mono_now=t0 + 1.0 + gap,
+        )
+        finals = [e.text for e in ev if e.is_final]
+        self.assertEqual(finals, [self.S7, self.S8])
+        self.assertEqual(engine._finalized_turn_prefix, "")
+
+    def test_fresh_short_repeat_and_disjoint_turn_not_swallowed(self):
+        engine = GeminiLiveEngine(AppConfig())
+        gap = DISCONNECT_DEDUP_WINDOW_SEC + 6.0
+        t0 = 200.0
+        seed = engine._segment_streaming_event(
+            " ".join([self.S1, self.S2, self.S3, self.S4, self.S5, self.S6]),
+            is_final=True,
+            mono_now=t0,
+        )
+        self.assertTrue(any(e.is_final for e in seed))
+        self.assertGreaterEqual(len(engine._session_finalized_tokens), 4)
+
+        # Legitimate short-phrase repeats far outside the 5s guard window.
+        ev = engine._segment_streaming_event("Amen.", is_final=True, mono_now=t0 + gap)
+        self.assertEqual([e.text for e in ev if e.is_final], ["Amen."])
+        ev = engine._segment_streaming_event(
+            "Thank you.", is_final=True, mono_now=t0 + 2 * gap
+        )
+        self.assertEqual([e.text for e in ev if e.is_final], ["Thank you."])
+
+        # Completely disjoint fresh turn is untouched.
+        disjoint = "Quantum physics lectures begin promptly tomorrow morning."
+        ev = engine._segment_streaming_event(
+            disjoint, is_final=True, mono_now=t0 + 3 * gap
+        )
+        self.assertEqual([e.text for e in ev if e.is_final], [disjoint])
+
+    async def test_session_prefix_reset_on_new_connection_and_stop(self):
+        engine = GeminiLiveEngine(AppConfig())
+        engine._segment_streaming_event(
+            " ".join([self.S1, self.S2]), is_final=True, mono_now=300.0
+        )
+        self.assertTrue(engine._session_finalized_prefix)
+        self.assertGreaterEqual(len(engine._session_finalized_tokens), 4)
+
+        # Turn resets (every generationComplete) must NOT clear session tracking.
+        engine._reset_turn_state()
+        self.assertTrue(engine._session_finalized_prefix)
+        self.assertGreaterEqual(len(engine._session_finalized_tokens), 4)
+
+        # New WebSocket connection / rotation clears it cleanly.
+        engine._reset_session_prefix_state()
+        self.assertEqual(engine._session_finalized_prefix, "")
+        self.assertEqual(engine._session_finalized_tokens, [])
+        self.assertEqual(engine._session_finalized_sentences, [])
+        self.assertEqual(engine._session_finalized_sentence_tokens, [])
+
+        # stop() also clears it.
+        engine._segment_streaming_event(
+            " ".join([self.S1, self.S2]), is_final=True, mono_now=310.0
+        )
+        self.assertGreaterEqual(len(engine._session_finalized_tokens), 4)
+        await engine.stop()
+        self.assertEqual(engine._session_finalized_prefix, "")
+        self.assertEqual(engine._session_finalized_tokens, [])
+        self.assertEqual(engine._session_finalized_sentences, [])
+        self.assertEqual(engine._session_finalized_sentence_tokens, [])
+
+    def test_lagging_cumulative_checkpoint_emits_nothing(self):
+        engine = GeminiLiveEngine(AppConfig())
+        gap = DISCONNECT_DEDUP_WINDOW_SEC + 6.0
+        t0 = 400.0
+
+        s1 = "We gather here this morning with grateful hearts to reflect on patience and steadfast kindness."
+        s2 = "The speaker opened the old leather notebook and read each carefully written line aloud."
+        s3 = "Everyone in the front row leaned forward while the morning light crossed the wooden floor."
+        s4 = "Then the entire choir stood together in harmony and sang the opening verse softly."
+        s5 = "A calm quiet filled the hall while the last chord faded into the rafters."
+        s6 = "The teacher spoke clearly about mercy, perseverance, and keeping promises to our neighbors."
+        s7 = "Afterward we shared warm bread around the long tables in the courtyard outside."
+        s_joy = (
+            "Joy arrives unexpectedly whenever people choose generosity over fear and listen "
+            "closely to one another across long seasons of doubt and waiting together."
+        )
+
+        # Turn 1: finalize S1..S5 via interims, then confirm cumulative checkpoint S1..S5.
+        ev = engine._segment_streaming_event(
+            " ".join([s1, s2, s3, s4, s5]) + " Trailing partial words",
+            is_final=False,
+            mono_now=t0,
+        )
+        self.assertEqual([e.text for e in ev if e.is_final], [s1, s2, s3, s4, s5])
+        ev = engine._segment_streaming_event(
+            " ".join([s1, s2, s3, s4, s5]),
+            is_final=True,
+            mono_now=t0 + 1.0,
+        )
+        self.assertEqual(ev, [])
+
+        # Turn 2: interims advance ahead through S6, S7, and S_joy (~119+ tokens).
+        ev = engine._segment_streaming_event(
+            " ".join([s6, s7, s_joy]) + " Still speaking more words",
+            is_final=False,
+            mono_now=t0 + 2.0,
+        )
+        self.assertEqual([e.text for e in ev if e.is_final], [s6, s7, s_joy])
+        sess_count_before = len(engine._session_finalized_tokens)
+        self.assertGreater(sess_count_before, 110)
+
+        # Delayed cumulative inputTranscription checkpoint sends only S1..S7 (~92 tokens < n_sess)
+        # well past the 5s guard window. Must emit nothing and not bloat session tokens.
+        lagging_s1_s7 = " ".join([s1, s2, s3, s4, s5, s6, s7])
+        self.assertLess(len(lagging_s1_s7.split()), sess_count_before)
+        ev = engine._segment_streaming_event(
+            lagging_s1_s7,
+            is_final=True,
+            mono_now=t0 + 2.0 + gap,
+        )
+        self.assertEqual(ev, [])
+        self.assertEqual(len(engine._session_finalized_tokens), sess_count_before)
+
+        # Even a much earlier checkpoint (< 70% of n_sess) must emit nothing.
+        ev = engine._segment_streaming_event(
+            " ".join([s1, s2, s3, s4, s5]),
+            is_final=True,
+            mono_now=t0 + 3.0 + 2 * gap,
+        )
+        self.assertEqual(ev, [])
+        self.assertEqual(len(engine._session_finalized_tokens), sess_count_before)
+
+    def test_skipped_middle_interim_sentences_emits_only_new(self):
+        engine = GeminiLiveEngine(AppConfig())
+        gap = DISCONNECT_DEDUP_WINDOW_SEC + 6.0
+        t0 = 500.0
+
+        s_joy = "Joyfulness grows quietly when neighbors help each other carry heavy burdens."
+        s_kit = "Every kitchen window glowed warmly as evening settled over the quiet street."
+        s_acq = "Acquiring wisdom requires steady curiosity and honest conversation every single week."
+        s_val = "Valleys eventually bloom again once spring rain returns to the dry hillside."
+
+        # Turn 1: establish prior turn session history with S1..S5.
+        ev = engine._segment_streaming_event(
+            " ".join([self.S1, self.S2, self.S3, self.S4, self.S5])
+            + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0,
+        )
+        self.assertEqual(
+            [e.text for e in ev if e.is_final],
+            [self.S1, self.S2, self.S3, self.S4, self.S5],
+        )
+        self.assertEqual(
+            engine._segment_streaming_event(
+                " ".join([self.S1, self.S2, self.S3, self.S4, self.S5]),
+                is_final=True,
+                mono_now=t0 + 1.0,
+            ),
+            [],
+        )
+
+        # Turn 2: interims finalize S6, S7, S_joy, S_kit, and S_acq.
+        ev = engine._segment_streaming_event(
+            " ".join([self.S6, self.S7, s_joy, s_kit, s_acq])
+            + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0 + 2.0,
+        )
+        self.assertEqual(
+            [e.text for e in ev if e.is_final],
+            [self.S6, self.S7, s_joy, s_kit, s_acq],
+        )
+        sent_count_before = len(engine._session_finalized_sentences)
+
+        # Cumulative inputTranscription omits [S_joy, S_kit] from the middle and sends
+        # S1..S7 + S_acq + S_val. Must strip S1..S7, filter skipped-after S_acq, and emit ONLY [S_val].
+        ev = engine._segment_streaming_event(
+            " ".join(
+                [
+                    self.S1,
+                    self.S2,
+                    self.S3,
+                    self.S4,
+                    self.S5,
+                    self.S6,
+                    self.S7,
+                    s_acq,
+                    s_val,
+                ]
+            ),
+            is_final=True,
+            mono_now=t0 + 2.0 + gap,
+        )
+        finals = [e.text for e in ev if e.is_final]
+        self.assertEqual(finals, [s_val])
+        self.assertEqual(len(engine._session_finalized_sentences), sent_count_before + 1)
+        self.assertEqual(engine._session_finalized_sentences[-1], s_val)
 
 
 if __name__ == "__main__":
