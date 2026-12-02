@@ -21,7 +21,11 @@ import aiohttp
 from obs_captioner.audio_capture import AudioCapture
 from obs_captioner.config import AppConfig, AudioConfig, TranslationConfig
 from obs_captioner.engines.base import TranscriptEvent
-from obs_captioner.engines.gemini_live import DISCONNECT_DEDUP_WINDOW_SEC, GeminiLiveEngine
+from obs_captioner.engines.gemini_live import (
+    DISCONNECT_DEDUP_WINDOW_SEC,
+    GeminiLiveEngine,
+    _TurnStateSnapshot,
+)
 from obs_captioner.formatter import TextFormatter, _get_known_words
 from obs_captioner.history import HistoryEntry, TranscriptHistory
 from obs_captioner.obs.caption_sink import CaptionSink
@@ -2843,6 +2847,180 @@ class TestGeminiLiveSessionCumulativeCheckpoints(unittest.IsolatedAsyncioTestCas
         self.assertEqual(finals, [s_val])
         self.assertEqual(len(engine._session_finalized_sentences), sent_count_before + 1)
         self.assertEqual(engine._session_finalized_sentences[-1], s_val)
+
+    async def test_drain_and_close_strips_session_cumulative_final_on_rotation(self):
+        engine = GeminiLiveEngine(AppConfig())
+        t0 = 600.0
+
+        # Multi-turn session: S1..S5 finalized in Turn 1, S6 finalized in Turn 2.
+        ev = engine._segment_streaming_event(
+            " ".join([self.S1, self.S2, self.S3, self.S4, self.S5])
+            + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0,
+        )
+        self.assertEqual(
+            [e.text for e in ev if e.is_final],
+            [self.S1, self.S2, self.S3, self.S4, self.S5],
+        )
+        self.assertEqual(
+            engine._segment_streaming_event(
+                " ".join([self.S1, self.S2, self.S3, self.S4, self.S5]),
+                is_final=True,
+                mono_now=t0 + 1.0,
+            ),
+            [],
+        )
+        ev = engine._segment_streaming_event(
+            self.S6 + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0 + 2.0,
+        )
+        self.assertEqual([e.text for e in ev if e.is_final], [self.S6])
+        self.assertTrue(engine._session_has_prior_turn)
+
+        # Snapshot pre-rotation state and reset session state (simulating start_streaming rotation).
+        turn_snapshot = _TurnStateSnapshot(
+            finalized_turn_prefix=engine._finalized_turn_prefix,
+            latest_interim_text=engine._latest_interim_text,
+            turn_spaced_pairs=set(engine._turn_spaced_pairs),
+            session_finalized_tokens=list(engine._session_finalized_tokens),
+            session_finalized_sentence_tokens=[
+                list(st) for st in engine._session_finalized_sentence_tokens
+            ],
+            session_has_prior_turn=bool(engine._session_has_prior_turn),
+        )
+        engine._reset_turn_state()
+        engine._reset_session_prefix_state()
+
+        cumulative_with_s7 = " ".join(
+            [
+                self.S1_REVISED,
+                self.S2,
+                self.S3,
+                self.S4,
+                self.S5,
+                self.S6,
+                self.S7,
+            ]
+        )
+        msg_cumulative = aiohttp.WSMessage(
+            type=aiohttp.WSMsgType.TEXT,
+            data=json.dumps(
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": cumulative_with_s7},
+                    }
+                }
+            ),
+            extra=None,
+        )
+        msg_cumulative_repeat = aiohttp.WSMessage(
+            type=aiohttp.WSMsgType.TEXT,
+            data=json.dumps(
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": cumulative_with_s7},
+                        "turnComplete": True,
+                    }
+                }
+            ),
+            extra=None,
+        )
+
+        old_ws = MagicMock()
+        old_ws.closed = False
+        old_ws.send_str = AsyncMock()
+        old_ws.close = AsyncMock()
+        queued = [msg_cumulative, msg_cumulative_repeat]
+
+        async def recv_side_effect(timeout=1.0):
+            if queued:
+                return queued.pop(0)
+            old_ws.closed = True
+            raise asyncio.TimeoutError()
+
+        old_ws.receive = AsyncMock(side_effect=recv_side_effect)
+        old_session = MagicMock()
+        old_session.close = AsyncMock()
+
+        emitted: list[str] = []
+
+        async def on_tx(seg_ev):
+            if seg_ev.is_final:
+                emitted.append(seg_ev.text)
+
+        await engine._drain_and_close(
+            old_session,
+            old_ws,
+            on_transcript=on_tx,
+            drain_turn_prefix=turn_snapshot.finalized_turn_prefix,
+            send_stream_end=True,
+            drain_interim_text=turn_snapshot.latest_interim_text,
+            drain_spaced_pairs=turn_snapshot.turn_spaced_pairs,
+            drain_session_tokens=turn_snapshot.session_finalized_tokens,
+            drain_session_sentence_tokens=turn_snapshot.session_finalized_sentence_tokens,
+            drain_session_has_prior_turn=turn_snapshot.session_has_prior_turn,
+        )
+
+        old_ws.send_str.assert_awaited_once_with(
+            json.dumps({"realtimeInput": {"audioStreamEnd": True}})
+        )
+        self.assertEqual(emitted, [self.S7])
+        self.assertEqual(engine._last_final_turn_prefix, self.S7)
+        self.assertNotIn("God itself", engine._last_final_turn_prefix)
+        self.assertNotIn("Godself", engine._last_final_turn_prefix)
+
+        # A cumulative inputTranscription with nothing new beyond the snapshot emits [].
+        cumulative_only_prior = " ".join(
+            [self.S1_REVISED, self.S2, self.S3, self.S4, self.S5, self.S6]
+        )
+        msg_nothing_new = aiohttp.WSMessage(
+            type=aiohttp.WSMsgType.TEXT,
+            data=json.dumps(
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": cumulative_only_prior},
+                        "turnComplete": True,
+                    }
+                }
+            ),
+            extra=None,
+        )
+        old_ws2 = MagicMock()
+        old_ws2.closed = False
+        old_ws2.send_str = AsyncMock()
+        old_ws2.close = AsyncMock()
+        sent2 = False
+
+        async def recv2(timeout=1.0):
+            nonlocal sent2
+            if not sent2:
+                sent2 = True
+                return msg_nothing_new
+            old_ws2.closed = True
+            raise asyncio.TimeoutError()
+
+        old_ws2.receive = AsyncMock(side_effect=recv2)
+        emitted2: list[str] = []
+
+        async def on_tx2(seg_ev):
+            if seg_ev.is_final:
+                emitted2.append(seg_ev.text)
+
+        await engine._drain_and_close(
+            old_session,
+            old_ws2,
+            on_transcript=on_tx2,
+            drain_turn_prefix=turn_snapshot.finalized_turn_prefix,
+            send_stream_end=True,
+            drain_interim_text=turn_snapshot.latest_interim_text,
+            drain_spaced_pairs=turn_snapshot.turn_spaced_pairs,
+            drain_session_tokens=turn_snapshot.session_finalized_tokens,
+            drain_session_sentence_tokens=turn_snapshot.session_finalized_sentence_tokens,
+            drain_session_has_prior_turn=turn_snapshot.session_has_prior_turn,
+        )
+        self.assertEqual(emitted2, [])
 
 
 if __name__ == "__main__":

@@ -67,6 +67,9 @@ class _TurnStateSnapshot:
     finalized_turn_prefix: str = ""
     latest_interim_text: Optional[str] = None
     turn_spaced_pairs: set[Tuple[str, str]] = field(default_factory=set)
+    session_finalized_tokens: List[str] = field(default_factory=list)
+    session_finalized_sentence_tokens: List[List[str]] = field(default_factory=list)
+    session_has_prior_turn: bool = False
 
 # Session duration thresholds for proactive graceful rotation (Google 600s ceiling)
 SESSION_PREWARM_THRESHOLD_SEC = 505.0   # (~8.4 minutes) start background pre-warm of replacement socket
@@ -1385,7 +1388,12 @@ class GeminiLiveEngine(BaseSTTEngine):
             self._session_finalized_sentence_tokens.append(st)
             self._session_finalized_tokens.extend(st)
 
-    def _strip_anchored_session_prefix(self, text: str) -> Tuple[str, int]:
+    def _strip_anchored_session_prefix(
+        self,
+        text: str,
+        session_tokens: Optional[List[str]] = None,
+        session_sentence_tokens: Optional[List[List[str]]] = None,
+    ) -> Tuple[str, int]:
         """Strip the session-cumulative finalized prefix from a checkpoint.
 
         Anchored at index 0 only: never scans for mid-text substring matches,
@@ -1394,7 +1402,11 @@ class GeminiLiveEngine(BaseSTTEngine):
         (n_text < n_sess) still strip cleanly and skipped middle interim
         sentences can be identified by the caller.
         """
-        sess_tokens = self._session_finalized_tokens
+        sess_tokens = (
+            self._session_finalized_tokens
+            if session_tokens is None
+            else session_tokens
+        )
         n_sess = len(sess_tokens)
         raw = (text or "").strip()
         if n_sess < 4 or not raw:
@@ -1412,7 +1424,12 @@ class GeminiLiveEngine(BaseSTTEngine):
 
         from collections import Counter
 
-        sent_tokens_list = self._session_finalized_sentence_tokens or [sess_tokens]
+        sent_tokens_source = (
+            self._session_finalized_sentence_tokens
+            if session_sentence_tokens is None
+            else session_sentence_tokens
+        )
+        sent_tokens_list = sent_tokens_source or [sess_tokens]
         cum_sess: Counter = Counter()
         cum_text: Counter = Counter()
         common = 0
@@ -1920,12 +1937,26 @@ class GeminiLiveEngine(BaseSTTEngine):
         old_recv_task: Optional[asyncio.Task] = None,
         drain_interim_text: Optional[str] = None,
         drain_spaced_pairs: Optional[set[Tuple[str, str]]] = None,
+        drain_session_tokens: Optional[List[str]] = None,
+        drain_session_sentence_tokens: Optional[List[List[str]]] = None,
+        drain_session_has_prior_turn: bool = False,
     ) -> None:
         """Send audioStreamEnd (if requested), listen to old_ws for up to 1.0s, parse final inputTranscription, and cleanly close."""
         ev = final_received_event or drain_completed_event
         cb = on_transcript or getattr(self, "_on_transcript", None)
         max_words = max(12, min(80, int(getattr(self.config.audio, "max_sentence_words", 24) or 24)))
         snapshot_spaced_pairs = set(drain_spaced_pairs) if drain_spaced_pairs else set()
+        snapshot_session_sentence_tokens = (
+            [list(st) for st in drain_session_sentence_tokens]
+            if drain_session_sentence_tokens
+            else []
+        )
+        if drain_session_tokens is not None:
+            snapshot_session_tokens = list(drain_session_tokens)
+        elif snapshot_session_sentence_tokens:
+            snapshot_session_tokens = [w for st in snapshot_session_sentence_tokens for w in st]
+        else:
+            snapshot_session_tokens = []
         try:
             if old_recv_task is not None and not old_recv_task.done():
                 old_recv_task.cancel()
@@ -1991,23 +2022,56 @@ class GeminiLiveEngine(BaseSTTEngine):
 
                         drain_interim_text = None
 
-                        stripped = (
-                            _strip_finalized_prefix(text, drain_turn_prefix)
-                            if drain_turn_prefix
-                            else text.strip()
-                        )
+                        skipped_filter_start: Optional[int] = None
+                        if drain_session_has_prior_turn and snapshot_session_sentence_tokens:
+                            sess_stripped, matched_sent_idx = self._strip_anchored_session_prefix(
+                                text,
+                                session_tokens=snapshot_session_tokens,
+                                session_sentence_tokens=snapshot_session_sentence_tokens,
+                            )
+                            if matched_sent_idx >= 0:
+                                stripped = sess_stripped
+                                if matched_sent_idx >= 1:
+                                    skipped_filter_start = matched_sent_idx + 1
+                            else:
+                                stripped = (
+                                    _strip_finalized_prefix(text, drain_turn_prefix)
+                                    if drain_turn_prefix
+                                    else text.strip()
+                                )
+                        else:
+                            stripped = (
+                                _strip_finalized_prefix(text, drain_turn_prefix)
+                                if drain_turn_prefix
+                                else text.strip()
+                            )
                         if not stripped:
                             if drain_completed_event is not None:
                                 drain_completed_event.set()
                             continue
 
                         parts = _split_final_paragraph(stripped, max_words=max_words)
-                        if parts:
-                            # Guard the replacement socket against replaying
-                            # the trailing sentence drained here.
-                            self._last_final_turn_prefix = text.strip()
-                            self._last_final_turn_sentences = list(parts)
-                            self._last_final_turn_mono = time.monotonic()
+                        if skipped_filter_start is not None:
+                            parts = _filter_skipped_session_parts(
+                                parts,
+                                snapshot_session_sentence_tokens[skipped_filter_start:],
+                            )
+                        if not parts:
+                            if drain_completed_event is not None:
+                                drain_completed_event.set()
+                            continue
+
+                        # Guard the replacement socket against replaying
+                        # the trailing sentence drained here.
+                        self._last_final_turn_prefix = stripped
+                        self._last_final_turn_sentences = list(parts)
+                        self._last_final_turn_mono = time.monotonic()
+                        if drain_session_has_prior_turn and snapshot_session_sentence_tokens:
+                            for part in parts:
+                                pt = [_norm_word(w) for w in part.split() if _norm_word(w)]
+                                if pt:
+                                    snapshot_session_sentence_tokens.append(pt)
+                                    snapshot_session_tokens.extend(pt)
                         for idx, part in enumerate(parts):
                             seg_ev = TranscriptEvent(
                                 text=part,
@@ -2824,6 +2888,11 @@ class GeminiLiveEngine(BaseSTTEngine):
                                                 finalized_turn_prefix=self._finalized_turn_prefix,
                                                 latest_interim_text=self._latest_interim_text,
                                                 turn_spaced_pairs=set(self._turn_spaced_pairs),
+                                                session_finalized_tokens=list(self._session_finalized_tokens),
+                                                session_finalized_sentence_tokens=[
+                                                    list(st) for st in self._session_finalized_sentence_tokens
+                                                ],
+                                                session_has_prior_turn=bool(self._session_has_prior_turn),
                                             )
 
                                             # 1. Atomic 0ms synchronous pointer swap to new session first
@@ -2867,6 +2936,9 @@ class GeminiLiveEngine(BaseSTTEngine):
                                                     old_recv_task=old_recv_subtask,
                                                     drain_interim_text=turn_snapshot.latest_interim_text,
                                                     drain_spaced_pairs=turn_snapshot.turn_spaced_pairs,
+                                                    drain_session_tokens=turn_snapshot.session_finalized_tokens,
+                                                    drain_session_sentence_tokens=turn_snapshot.session_finalized_sentence_tokens,
+                                                    drain_session_has_prior_turn=turn_snapshot.session_has_prior_turn,
                                                 )
                                             )
                                             self._drain_tasks.add(drain_t)
