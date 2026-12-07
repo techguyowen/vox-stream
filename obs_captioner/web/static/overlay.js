@@ -361,25 +361,55 @@ function renderFinalLines(activeInterim = false) {
         .join("");
 }
 
+const MAX_INTERIM_CHARS = 220;
+const MAX_INTERIM_WORDS = 30;
+
+function trimInterimTail(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return "";
+    const words = raw.split(/\s+/);
+    let sliced = words;
+    if (words.length > MAX_INTERIM_WORDS) {
+        sliced = words.slice(words.length - MAX_INTERIM_WORDS);
+    }
+    let joined = sliced.join(" ");
+    if (joined.length > MAX_INTERIM_CHARS) {
+        while (sliced.length > 1 && joined.length > MAX_INTERIM_CHARS) {
+            sliced.shift();
+            joined = sliced.join(" ");
+        }
+        if (joined.length > MAX_INTERIM_CHARS) {
+            joined = joined.slice(joined.length - MAX_INTERIM_CHARS);
+        }
+    }
+    if (joined.length < raw.length) {
+        return `… ${joined}`;
+    }
+    return joined;
+}
+
 function renderInterim(text) {
     if (!text) {
         interimLineEl.innerHTML = "";
         return;
     }
 
+    const boundedText = trimInterimTail(text);
+
     if (config.animation_style === "karaoke") {
-        const words = text.split(" ");
+        const words = boundedText.split(" ");
         const lastWord = words.pop() || "";
         const prefix = words.join(" ");
         interimLineEl.innerHTML = `${escapeHtml(prefix)} <span class="anim-karaoke-highlight">${escapeHtml(lastWord)}</span>`;
     } else if (config.animation_style === "word_pop") {
-        const words = text.split(" ");
+        const words = boundedText.split(" ");
         const lastWord = words.pop() || "";
         const prefix = words.join(" ");
         interimLineEl.innerHTML = `${escapeHtml(prefix)} <span class="anim-word-pop">${escapeHtml(lastWord)}</span>`;
     } else {
-        interimLineEl.innerText = text;
+        interimLineEl.innerText = boundedText;
     }
+    interimLineEl.scrollTop = interimLineEl.scrollHeight;
 }
 
 function escapeHtml(str) {

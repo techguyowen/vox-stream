@@ -655,6 +655,52 @@ body {
     }
 }
 
+/* Narrow-tablet & compact-desktop band (769px..1149px): prevent header action clipping */
+@media (min-width: 769px) and (max-width: 1149px) {
+    .header-bar {
+        padding: max(8px, env(safe-area-inset-top, 8px)) max(12px, env(safe-area-inset-right, 12px)) 8px max(12px, env(safe-area-inset-left, 12px));
+        gap: 6px;
+    }
+    .header-main-row {
+        flex-wrap: wrap;
+        gap: 6px 8px;
+    }
+    .header-left {
+        gap: 8px;
+        min-width: 0;
+        flex-shrink: 1;
+    }
+    .brand-badge .brand-sub {
+        display: none;
+    }
+    .status-pill {
+        max-width: 120px;
+    }
+    .header-quick-actions {
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        flex-shrink: 1;
+        gap: 4px;
+        max-width: 100%;
+    }
+    .header-quick-actions .ctrl-btn {
+        padding: 4px 7px;
+        font-size: 11.5px;
+    }
+    .header-controls-row {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .header-controls-row .theme-select {
+        width: auto;
+        flex: 1 1 180px;
+        min-width: 140px;
+        max-width: 260px;
+        padding: 5px 8px;
+        font-size: 12px;
+    }
+}
+
 /* Tablet & Mobile Optimization (<= 768px) */
 @media (max-width: 768px) {
     .header-bar {
@@ -757,8 +803,8 @@ body {
     }
 }
 
-/* Narrow screens (<= 768px): hide button labels so header buttons remain compact icon buttons */
-@media (max-width: 768px) {
+/* Narrow screens & tablets (<= 960px): hide button text labels so header buttons stay compact without clipping */
+@media (max-width: 960px) {
     .settings-label {
         display: none !important;
     }

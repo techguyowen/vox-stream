@@ -498,14 +498,13 @@ function isInterimFillerToken(token) {
     return INTERIM_FILLER_SINGLE.indexOf(bare) !== -1;
 }
 
-// True when words[idx] participates in a multi-word filler ("you know", "i mean").
+// True when words[idx] participates in a multi-word filler ("i mean").
 function isInterimFillerPairAt(words, idx) {
     const bare = (w) => String(w || '').toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '');
     const cur = bare(words[idx]);
     const prev = idx > 0 ? bare(words[idx - 1]) : '';
     const next = idx < words.length - 1 ? bare(words[idx + 1]) : '';
-    return ((prev === 'you' && cur === 'know') || (cur === 'you' && next === 'know') ||
-            (prev === 'i' && cur === 'mean') || (cur === 'i' && next === 'mean'));
+    return ((prev === 'i' && cur === 'mean') || (cur === 'i' && next === 'mean'));
 }
 
 function formatSmoothInterimWordAt(words, idx) {
@@ -526,7 +525,7 @@ function formatInterimWithFillers(text) {
     for (let i = 0; i < tokens.length; i++) {
         const bareCur = bare(tokens[i]);
         const bareNxt = i + 1 < tokens.length ? bare(tokens[i + 1]) : '';
-        if ((bareCur === 'you' && bareNxt === 'know') || (bareCur === 'i' && bareNxt === 'mean')) {
+        if (bareCur === 'i' && bareNxt === 'mean') {
             parts.push('<span class="filler-word">' + formatBionicReading(tokens[i]) + ' ' + formatBionicReading(tokens[i + 1]) + '</span>');
             i++;
             continue;

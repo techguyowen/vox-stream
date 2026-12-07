@@ -199,6 +199,13 @@ body.align-top .caption-box.hidden {
     word-break: break-word;
     font-style: var(--font-style, normal);
     text-wrap: balance;
+    max-height: min(calc(var(--font-size) * var(--line-height) * 3 + 4px), 38vh);
+    overflow-y: auto;
+    scrollbar-width: none;
+}
+
+.interim-line::-webkit-scrollbar {
+    display: none;
 }
 
 /* Animations */

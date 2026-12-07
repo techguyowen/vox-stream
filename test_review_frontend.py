@@ -1774,5 +1774,163 @@ const assert = require('assert');
         self.assertIn("OVERLAY-PRESERVES-LINES-AND-INTERIM-PASSED", proc.stdout)
 
 
+class TestFrontendTargetedFixes(unittest.TestCase):
+    """Targeted regression tests for interim filler dimming, overlay interim cap, 769-1149px header, and dashboard fixes."""
+
+    def test_interim_filler_dimming_excludes_you_know_in_vm(self):
+        driver = _COMMON_VM_HARNESS + r"""
+const assert = require('assert');
+const env = createDisplayEnv();
+env.loadScripts();
+env.run(`escapeHtml = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');`);
+
+const html = env.run("formatInterimWithFillers('um you know uh i mean grace')");
+assert(html.includes('<span class="filler-word">um</span>'), 'expected um to be dimmed: ' + html);
+assert(html.includes('<span class="filler-word">uh</span>'), 'expected uh to be dimmed: ' + html);
+assert(html.includes('<span class="filler-word">i mean</span>'), 'expected i mean to be dimmed: ' + html);
+assert(!html.includes('<span class="filler-word">you know</span>'), 'you know must not be dimmed: ' + html);
+assert(!html.includes('<span class="filler-word">you</span>'), 'you must not be dimmed: ' + html);
+assert(!html.includes('<span class="filler-word">know</span>'), 'know must not be dimmed: ' + html);
+
+env.run("var _w = ['you', 'know', 'i', 'mean', 'um'];");
+assert.strictEqual(env.run("formatSmoothInterimWordAt(_w, 0)"), 'you');
+assert.strictEqual(env.run("formatSmoothInterimWordAt(_w, 1)"), 'know');
+assert.strictEqual(env.run("formatSmoothInterimWordAt(_w, 2)"), '<span class="filler-word">i</span>');
+assert.strictEqual(env.run("formatSmoothInterimWordAt(_w, 3)"), '<span class="filler-word">mean</span>');
+assert.strictEqual(env.run("formatSmoothInterimWordAt(_w, 4)"), '<span class="filler-word">um</span>');
+
+console.log('INTERIM-FILLER-YOU-KNOW-PASSED');
+"""
+        proc = _run_node_vm(driver)
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("INTERIM-FILLER-YOU-KNOW-PASSED", proc.stdout)
+
+    def test_overlay_interim_height_bounded_and_tail_trimmed(self):
+        style_css = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
+        self.assertIn(".interim-line {", style_css)
+        self.assertIn("max-height:", style_css)
+        self.assertIn("overflow-y: auto;", style_css)
+
+        driver = _COMMON_VM_HARNESS + r"""
+const assert = require('assert');
+(async () => {
+  const env = createDisplayEnv({ search: '' });
+  env.setFetchHandler(async () => ({ ok: true, status: 200, json: async () => ({ overlay: { max_lines: 2 } }) }));
+  env.loadScripts(['overlay.js']);
+  for (const fn of (env.windowListeners.DOMContentLoaded || [])) {
+    await fn();
+  }
+
+  const interimLineEl = env.documentMock.getElementById('interim-line');
+  interimLineEl.scrollHeight = 240;
+
+  // Build a 60-word (~400+ char) interim transcript
+  const longWords = Array.from({ length: 60 }, (_, i) => `word${i + 1}`);
+  const longText = longWords.join(' ');
+  env.wsInstances[0].onmessage({
+    data: JSON.stringify({ seq: 1, utterance_id: 1, is_final: false, text: longText }),
+  });
+
+  const stripTags = (s) => String(s || '').replace(/<[^>]+>/g, '').trim();
+  const rendered = stripTags(interimLineEl.innerHTML);
+  assert(rendered.startsWith('… '), 'expected ellipsis prefix on trimmed interim: ' + rendered);
+  assert(rendered.includes('word60'), 'expected newest word60 to remain visible: ' + rendered);
+  assert(!rendered.includes('word1 '), 'expected oldest word1 to be trimmed: ' + rendered);
+  assert(rendered.length <= 225, 'expected bounded interim length, got ' + rendered.length);
+  assert.strictEqual(interimLineEl.scrollTop, 240, 'expected scrollTop pinned to scrollHeight');
+
+  console.log('OVERLAY-INTERIM-BOUNDED-PASSED');
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+"""
+        proc = _run_node_vm(driver)
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("OVERLAY-INTERIM-BOUNDED-PASSED", proc.stdout)
+
+    def test_display_css_narrow_tablet_header_rules(self):
+        css = (STATIC_DIR / "display.css").read_text(encoding="utf-8")
+        self.assertIn("@media (min-width: 769px) and (max-width: 1149px)", css)
+        self.assertIn("@media (max-width: 960px)", css)
+        self.assertIn("@media (min-width: 1150px)", css)
+        self.assertIn("@media (min-width: 1150px) and (max-width: 1420px)", css)
+
+    def test_dashboard_update_church_mode_labels_and_footer_version_in_vm(self):
+        from obs_captioner.version import VERSION
+        dashboard_html = (STATIC_DIR / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn(f'<span id="footerAppVersion">v{VERSION}</span>', dashboard_html)
+        self.assertNotIn("VoxStream v1.2.6", dashboard_html)
+
+        driver = _COMMON_VM_HARNESS + r"""
+const assert = require('assert');
+(async () => {
+  const env = createDisplayEnv();
+  env.windowMock.location.pathname = '/dashboard';
+  env.sandbox.alert = () => {};
+  env.sandbox.confirm = () => false;
+  env.sandbox.prompt = () => null;
+  env.sandbox.window.fetch = async (url) => {
+    if (url === '/api/profiles') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          active_profile: 'general',
+          profiles: [{ id: 'general', name: 'General Event', church_mode: false, is_builtin: true }],
+          profile: { id: 'general', name: 'General Event', church_mode: false, speech_biasing_words: [] },
+        }),
+      };
+    }
+    if (url === '/api/status') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          app_version: '1.3.1',
+          is_running: true,
+          engine: 'vosk',
+        }),
+      };
+    }
+    if (url === '/api/vocabulary') {
+      return { ok: true, status: 200, json: async () => ({ custom_terms: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  env.sandbox.fetch = (...args) => env.sandbox.window.fetch(...args);
+  const profileSelect = env.documentMock.getElementById('profile_select');
+  profileSelect.options = [];
+  profileSelect.appendChild = (opt) => {
+    profileSelect.children.push(opt);
+    profileSelect.options.push(opt);
+    if (opt.selected) profileSelect.value = opt.value;
+    return opt;
+  };
+  env.loadScripts(['dashboard.js']);
+
+  // Top-level updateChurchModeLabels must be defined and callable from loadProfiles()
+  assert.strictEqual(env.run('typeof updateChurchModeLabels'), 'function');
+  await env.run('loadProfiles()');
+  const orgLabel = env.documentMock.getElementById('church_name_label');
+  assert(orgLabel.innerHTML.includes('Organization Name'), 'expected non-church label after loadProfiles');
+
+  // Footer version sync from /api/status and /api/updater/status
+  const footerEl = env.documentMock.getElementById('footerAppVersion');
+  await env.run('refreshEngineStatus()');
+  assert.strictEqual(footerEl.textContent, 'v1.3.1');
+
+  env.run("renderUpdateUI({ current_version: '1.3.1', current_commit: '87a3daa', update_available: false })");
+  assert.strictEqual(footerEl.textContent, 'v1.3.1 (87a3daa)');
+
+  // Subsequent /api/status poll must preserve commit suffix for matching version
+  await env.run('refreshEngineStatus()');
+  assert.strictEqual(footerEl.textContent, 'v1.3.1 (87a3daa)');
+
+  console.log('DASHBOARD-FIXES-PASSED');
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+"""
+        proc = _run_node_vm(driver)
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("DASHBOARD-FIXES-PASSED", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

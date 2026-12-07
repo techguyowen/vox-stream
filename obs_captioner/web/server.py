@@ -837,12 +837,14 @@ class WebOverlayServer:
         }
 
     def _assemble_status_payload(self, probes: dict, host_key: str) -> dict:
+        from ..version import VERSION
         lan_ip = probes["lan_ip"]
         req_host = _strip_port(host_key) if host_key else ""
         if lan_ip == "127.0.0.1" and req_host and req_host not in ("127.0.0.1", "localhost", "0.0.0.0"):
             lan_ip = req_host
         port = self.config.overlay.port or 8765
         status_info = {
+            "app_version": VERSION,
             "engine": self.config.general.engine,
             "language": self.config.general.language,
             "audio_device": self.config.audio.device_name_filter,

@@ -2015,6 +2015,70 @@ function populateBackgroundControls(bgColor) {
     if (opacityLabel) opacityLabel.textContent = `${opacitySlider.value}%`;
 }
 
+function updateChurchModeLabels(isChurchMode) {
+    const cLabel = document.getElementById("church_name_label");
+    const cSubtext = document.getElementById("church_name_subtext");
+    const cSublabel = document.getElementById("church_name_sublabel");
+    const cInput = document.getElementById("church_name");
+    const cBtn = document.getElementById("btn-save-church-name");
+
+    if (isChurchMode) {
+        if (cLabel) cLabel.innerHTML = '<span>⛪ Church Name / Organization</span>';
+        if (cSublabel) cSublabel.textContent = 'Auto-formats your church & ministry names in live captions';
+        if (cSubtext) cSubtext.innerHTML = '✨ <strong>Universal Church Ready:</strong> Any church can enter their name here. VoxStream will automatically recognize and capitalize your church name, kids ministry, and campus references, while keeping all built-in scripture citations ("John 3:16") and sacred terms 100% active.';
+        if (cInput && !cInput.value.trim()) cInput.placeholder = 'e.g. Waypoint Church, Grace Community Church, First Baptist';
+        if (cBtn) cBtn.textContent = 'Save Church Name';
+    } else {
+        if (cLabel) cLabel.innerHTML = '<span>🏢 Organization Name</span>';
+        if (cSublabel) cSublabel.textContent = 'Auto-capitalizes and formats your company, school, or event name';
+        if (cSubtext) cSubtext.innerHTML = '🏢 <strong>General Organization Mode:</strong> Church Mode is turned off. Biblical scripture formatting and sacred terms are disabled, tailoring captions for corporate events, schools, keynote conferences, and municipal meetings.';
+        if (cInput && !cInput.value.trim()) cInput.placeholder = 'e.g. Acme Corporation, Lincoln High School, Tech Summit';
+        if (cBtn) cBtn.textContent = 'Save Organization Name';
+    }
+
+    const vBadge = document.getElementById("vocab-active-org-badge");
+    const vIcon = document.getElementById("vocab-active-org-icon");
+    const vLabel = document.getElementById("vocab-active-org-label");
+    if (isChurchMode) {
+        if (vIcon) vIcon.textContent = "⛪";
+        if (vLabel) vLabel.textContent = "Active Church:";
+        if (vBadge) {
+            vBadge.style.background = "rgba(245, 158, 11, 0.12)";
+            vBadge.style.borderColor = "rgba(245, 158, 11, 0.3)";
+            vBadge.style.color = "#FCD34D";
+        }
+    } else {
+        if (vIcon) vIcon.textContent = "🏢";
+        if (vLabel) vLabel.textContent = "Active Organization:";
+        if (vBadge) {
+            vBadge.style.background = "rgba(59, 130, 246, 0.12)";
+            vBadge.style.borderColor = "rgba(59, 130, 246, 0.3)";
+            vBadge.style.color = "#93C5FD";
+        }
+    }
+
+    const bBadge = document.getElementById("biasing-church-mode-badge");
+    const bDesc = document.getElementById("biasing-church-mode-desc");
+    if (bBadge) {
+        if (isChurchMode) {
+            bBadge.textContent = "✓ Active in Current Profile";
+            bBadge.style.background = "rgba(34, 197, 94, 0.15)";
+            bBadge.style.color = "#4ADE80";
+            bBadge.style.borderColor = "rgba(34, 197, 94, 0.3)";
+        } else {
+            bBadge.textContent = "✕ Disabled (General Profile)";
+            bBadge.style.background = "rgba(100, 116, 139, 0.2)";
+            bBadge.style.color = "#94A3B8";
+            bBadge.style.borderColor = "rgba(100, 116, 139, 0.3)";
+        }
+    }
+    if (bDesc) {
+        bDesc.textContent = isChurchMode
+            ? "When Church Mode is enabled, the following terms are passed directly into Gemini Live before transcription. You do not need to manually re-enter these standard church terms below:"
+            : "Church Mode is turned off for this profile. Standard church terms and scripture names are NOT being automatically biased. Only the custom words you add below will be passed to Gemini Live.";
+    }
+}
+
 // Populate Inputs with Config Values
 function populateFormFields(cfg) {
     // Style tab
@@ -2181,70 +2245,6 @@ function populateFormFields(cfg) {
             }
         }
     }
-
-function updateChurchModeLabels(isChurchMode) {
-    const cLabel = document.getElementById("church_name_label");
-    const cSubtext = document.getElementById("church_name_subtext");
-    const cSublabel = document.getElementById("church_name_sublabel");
-    const cInput = document.getElementById("church_name");
-    const cBtn = document.getElementById("btn-save-church-name");
-
-    if (isChurchMode) {
-        if (cLabel) cLabel.innerHTML = '<span>⛪ Church Name / Organization</span>';
-        if (cSublabel) cSublabel.textContent = 'Auto-formats your church & ministry names in live captions';
-        if (cSubtext) cSubtext.innerHTML = '✨ <strong>Universal Church Ready:</strong> Any church can enter their name here. VoxStream will automatically recognize and capitalize your church name, kids ministry, and campus references, while keeping all built-in scripture citations ("John 3:16") and sacred terms 100% active.';
-        if (cInput && !cInput.value.trim()) cInput.placeholder = 'e.g. Waypoint Church, Grace Community Church, First Baptist';
-        if (cBtn) cBtn.textContent = 'Save Church Name';
-    } else {
-        if (cLabel) cLabel.innerHTML = '<span>🏢 Organization Name</span>';
-        if (cSublabel) cSublabel.textContent = 'Auto-capitalizes and formats your company, school, or event name';
-        if (cSubtext) cSubtext.innerHTML = '🏢 <strong>General Organization Mode:</strong> Church Mode is turned off. Biblical scripture formatting and sacred terms are disabled, tailoring captions for corporate events, schools, keynote conferences, and municipal meetings.';
-        if (cInput && !cInput.value.trim()) cInput.placeholder = 'e.g. Acme Corporation, Lincoln High School, Tech Summit';
-        if (cBtn) cBtn.textContent = 'Save Organization Name';
-    }
-
-    const vBadge = document.getElementById("vocab-active-org-badge");
-    const vIcon = document.getElementById("vocab-active-org-icon");
-    const vLabel = document.getElementById("vocab-active-org-label");
-    if (isChurchMode) {
-        if (vIcon) vIcon.textContent = "⛪";
-        if (vLabel) vLabel.textContent = "Active Church:";
-        if (vBadge) {
-            vBadge.style.background = "rgba(245, 158, 11, 0.12)";
-            vBadge.style.borderColor = "rgba(245, 158, 11, 0.3)";
-            vBadge.style.color = "#FCD34D";
-        }
-    } else {
-        if (vIcon) vIcon.textContent = "🏢";
-        if (vLabel) vLabel.textContent = "Active Organization:";
-        if (vBadge) {
-            vBadge.style.background = "rgba(59, 130, 246, 0.12)";
-            vBadge.style.borderColor = "rgba(59, 130, 246, 0.3)";
-            vBadge.style.color = "#93C5FD";
-        }
-    }
-
-    const bBadge = document.getElementById("biasing-church-mode-badge");
-    const bDesc = document.getElementById("biasing-church-mode-desc");
-    if (bBadge) {
-        if (isChurchMode) {
-            bBadge.textContent = "✓ Active in Current Profile";
-            bBadge.style.background = "rgba(34, 197, 94, 0.15)";
-            bBadge.style.color = "#4ADE80";
-            bBadge.style.borderColor = "rgba(34, 197, 94, 0.3)";
-        } else {
-            bBadge.textContent = "✕ Disabled (General Profile)";
-            bBadge.style.background = "rgba(100, 116, 139, 0.2)";
-            bBadge.style.color = "#94A3B8";
-            bBadge.style.borderColor = "rgba(100, 116, 139, 0.3)";
-        }
-    }
-    if (bDesc) {
-        bDesc.textContent = isChurchMode
-            ? "When Church Mode is enabled, the following terms are passed directly into Gemini Live before transcription. You do not need to manually re-enter these standard church terms below:"
-            : "Church Mode is turned off for this profile. Standard church terms and scripture names are NOT being automatically biased. Only the custom words you add below will be passed to Gemini Live.";
-    }
-}
 
     // Audio tab
     if (cfg.general) {
@@ -5011,6 +5011,15 @@ async function refreshEngineStatus() {
         if (res.ok) {
             const data = await res.json();
             updateNetworkUrls(data);
+            const footerVerEl = document.getElementById("footerAppVersion");
+            const statusVer = data.app_version || data.current_version || data.version;
+            if (footerVerEl && statusVer) {
+                const normalized = String(statusVer).replace(/^v/i, "");
+                const commitSuffix = data.current_commit ? ` (${data.current_commit})` : "";
+                if (commitSuffix || !footerVerEl.dataset.hasCommit || !footerVerEl.textContent.startsWith(`v${normalized}`)) {
+                    footerVerEl.textContent = `v${normalized}${commitSuffix}`;
+                }
+            }
             if (data.instance_id) {
                 currentInstanceId = data.instance_id;
             }
@@ -6414,6 +6423,11 @@ function renderUpdateUI(status) {
     const currentC = status.current_commit ? ` (${status.current_commit})` : "";
     if (versionEl) {
         versionEl.textContent = `Current: v${currentV}${currentC}`;
+    }
+    const footerVerEl = document.getElementById("footerAppVersion");
+    if (footerVerEl && status.current_version) {
+        footerVerEl.textContent = `v${currentV}${currentC}`;
+        if (currentC) footerVerEl.dataset.hasCommit = "1";
     }
 
     const headerBadge = document.getElementById("btn-header-update");
