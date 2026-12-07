@@ -68,6 +68,7 @@ body {
     font-size: 0.875rem;
     line-height: 1.5;
     overflow-x: hidden;
+    overflow-x: clip;
 }
 
 .app-container {
@@ -594,6 +595,14 @@ body {
 @media (max-width: 900px) {
     .two-col-layout {
         grid-template-columns: 1fr;
+    }
+}
+
+@media (min-width: 1024px) {
+    .two-col-layout > .preview-panel {
+        position: sticky;
+        top: 16px;
+        align-self: start;
     }
 }
 

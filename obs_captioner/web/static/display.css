@@ -1035,7 +1035,7 @@ body.theme-hacker .scripture-prompter-text {
     display: flex;
     flex-direction: column;
     justify-content: flex-start;
-    padding: max(16px, env(safe-area-inset-top, 16px)) max(20px, env(safe-area-inset-right, 20px)) 0 max(20px, env(safe-area-inset-left, 20px));
+    padding: max(16px, env(safe-area-inset-top, 16px)) max(20px, env(safe-area-inset-right, 20px)) max(40px, env(safe-area-inset-bottom, 24px)) max(20px, env(safe-area-inset-left, 20px));
     box-sizing: border-box;
     width: 100%;
     position: relative;
@@ -1446,7 +1446,7 @@ body.mode-smooth.teleprompter-anchor .transcript-content {
 }
 
 body.has-pwa-banner .jump-live-btn {
-    bottom: calc(var(--pwa-banner-h, 76px) + 24px + env(safe-area-inset-bottom, 16px));
+    bottom: max(108px, calc(var(--pwa-banner-h, 76px) + 32px + env(safe-area-inset-bottom, 16px)));
 }
 
 body.has-pwa-banner .transcript-content {

@@ -4,7 +4,7 @@
 
 **Real-Time OBS Live Captioning, Multi-Language Translation & Church Broadcast Suite**
 
-[![Release](https://img.shields.io/badge/release-v1.2.8-0ea5e9.svg)](https://github.com/techguyowen/vox-stream/releases)
+[![Release](https://img.shields.io/github/v/release/techguyowen/vox-stream?color=0ea5e9&label=release)](https://github.com/techguyowen/vox-stream/releases)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776ab.svg)](https://www.python.org/)
 [![OBS Studio](https://img.shields.io/badge/OBS%20Studio-28.0%2B-darkgreen.svg)](https://obsproject.com/)
@@ -215,7 +215,7 @@ Designed for congregants reading on personal phones, Deaf/Hard-of-Hearing access
 
 ### 4. Offline Bible Engine & Spoken Scripture Lookup
 
-* **Spoken Citation Recognition**: Automatically formats and looks up spoken references across all 66 books (*"John chapter 3 verse 16"* $\rightarrow$ **`John 3:16`**, *"First Corinthians 13 4 through 7"* $\rightarrow$ **`1 Corinthians 13:4-7`**).
+* **Spoken Citation Recognition**: Automatically formats and looks up spoken references across all 66 books (*"John chapter 3 verse 16"* → **`John 3:16`**, *"First Corinthians 13 4 through 7"* → **`1 Corinthians 13:4-7`**).
 * **Stateful Sermon Context Tracking**: When a pastor establishes a main text (e.g., *"Turn to Romans chapter 8"*) and later says *"look down at verse 28"*, VoxStream resolves **`Romans 8:28`** automatically.
 * **3 Bundled Offline Translations (`< 0.1 ms` SQLite lookup)**:
   * **BSB (Berean Standard Bible)** — Modern ESV-equivalent phrasing.
@@ -279,9 +279,9 @@ Built for unattended 24/7 or nightly-shutdown church booth computers on Windows 
 
 ### Setup in OBS
 1. **In-OBS Control Dock**:
-   * In OBS, open **Docks → Custom Browser Docks...** $\rightarrow$ Name: `VoxStream` | URL: `http://127.0.0.1:8765/dashboard`
+   * In OBS, open **Docks → Custom Browser Docks...** → Name: `VoxStream` | URL: `http://127.0.0.1:8765/dashboard`
 2. **Transparent Stream Overlay**:
-   * Add a **Browser Source** to your scene $\rightarrow$ URL: `http://127.0.0.1:8765/` (`1920x1080`).
+   * Add a **Browser Source** to your scene → URL: `http://127.0.0.1:8765/` (`1920x1080`).
 3. **Enable OBS WebSocket v5**:
    * In OBS, open **Tools → WebSocket Server Settings** and enable the server (default port `4455`).
 
@@ -345,13 +345,13 @@ Full automation support for **Elgato Stream Deck**, **Bitfocus Companion**, **Pr
 
 ## Testing
 
-Run the automated test suites (850+ unit, integration, concurrency, and OS lifecycle tests):
+Run the automated test suites (600+ unit, integration, concurrency, frontend VM, and OS lifecycle tests):
 
 ```bash
-# Run core unittest suite (373+ tests)
+# Run core unittest suite (440+ tests)
 python test_captioner.py
 
-# Run full pytest suite including multi-user scaling, translation, and Windows/macOS UX (480+ tests)
+# Run full pytest suite across all 12 test modules (600+ tests)
 pytest -q
 ```
 
