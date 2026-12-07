@@ -141,7 +141,7 @@ fi
 # STEP 7: Desktop Launcher & Permissions
 # ------------------------------------------------------------------------------
 echo -e "${CYAN}[7/7] Setting permissions & creating application launcher...${NC}"
-chmod +x run_captioner.sh setup_linux.sh setup_mac.sh uninstall_linux.sh uninstall_mac.sh 2>/dev/null || true
+chmod +x run_captioner.sh run_launcher.sh setup_linux.sh setup_mac.sh uninstall_linux.sh uninstall_mac.sh 2>/dev/null || true
 
 # Optional: Create .desktop file if desktop environment exists
 DESKTOP_DIR="$HOME/.local/share/applications"

@@ -25,7 +25,13 @@ Welcome to the **VoxStream Live Captioner & Broadcast Suite** user manual. This 
 
 ## Quick Start (3-Minute Setup)
 
-Get live captions running on your stream and stage in 3 simple steps:
+Get live captions running on your stream and stage in a few simple steps:
+
+### Step 0: First-Time Setup (Run Once)
+If this is your first time running VoxStream on this computer (`Python 3.10+`, `3.10–3.12` recommended):
+* **Windows**: Double-click **`setup_windows.bat`** *(automatically installs Python 3.11 if missing, creates `.venv`, downloads default models, and configures Windows Firewall)*.
+* **macOS**: Open Terminal in this folder and run `./setup_mac.sh`.
+* **Linux**: Install system packages (`python3-venv`, `libportaudio2`, `ffmpeg`) and run `./setup_linux.sh`.
 
 ### Step 1: Launch VoxStream
 
@@ -80,24 +86,30 @@ VoxStream operates a unified local web server (port `8765` by default) that driv
 
 ## Choosing & Switching Speech Recognition Engines
 
-VoxStream features **7 multi-tier speech engines** that can be hot-swapped on the fly without restarting the application. You can switch engines at any time from the **Audio & Engine** tab in the Dashboard.
+VoxStream features **10 multi-tier speech engines** that can be hot-swapped on the fly without restarting the application. You can switch engines at any time from the **🎙️ Audio & Engine** tab in the Dashboard.
+
+> **Flagship Sunday Production Engine — Gemini 3.5 Transcribe Live (`gemini-3.5-transcribe-live`):**  
+> **Gemini 3.5 Transcribe Live** is the most heavily engineered and battle-tested engine in VoxStream for live church production. It features **seamless 12-minute hot-handoff WebSocket rotation** (pre-warming replacement sockets before session limits), **session-cumulative replay protection**, and **church lexicon & scripture awareness** at roughly **~\$0.35–\$0.55/hr** typical cost. **Vosk** (`vosk`) is configured as the zero-key offline fallback default in `config.py`.
 
 ### Engine Comparison Matrix
 
 | Engine | Accuracy | Latency | Offline / Private | Ideal Use Case |
 | :--- | :---: | :---: | :---: | :--- |
-| **Local Faster-Whisper** *(Default)* | **91.7%** | ~400–600ms | 100% Offline | **#1 Champion for Church Sermons**. Flawlessly recognizes biblical names (*Melchizedek, Nebuchadnezzar*), smart punctuation, zero word flapping. |
-| **Local Moonshine** | **89.5%** | ~120–200ms | 100% Offline | Lightweight neural transformer (~5x faster than Whisper). Ideal for modern laptops and Mac Apple Silicon. |
-| **Local Vosk / Kaldi** | **88.0%** | **~20–40ms** | 100% Offline | **Lowest Latency**. Syllable-by-syllable instant captions on any CPU (< 3% CPU usage). |
-| **Gemini 3.5 Transcribe Live** | **98.4%** | ~180–300ms | Cloud AI | High accuracy, contextual church vocabulary prompting, smart punctuation, and automated filler-word cleanup. |
+| **Gemini 3.5 Transcribe Live** | **98.4%** | ~180–300ms | Cloud AI | **Flagship Sunday Production Engine**. 12-min hot-handoff rotation, replay protection, church lexicon & scripture awareness, disfluency cleanup (~\$0.35–\$0.55/hr). |
+| **Local Faster-Whisper** | **91.7%** | ~400–600ms | 100% Offline | **#1 Offline Champion**. Recognizes biblical names (*Melchizedek, Nebuchadnezzar*) with smart punctuation and zero word flapping. |
+| **Local Vosk / Kaldi** *(Default Fallback)* | **88.0%** | **~20–40ms** | 100% Offline | **Offline Fallback Default & Lowest Latency**. Syllable-by-syllable instant captions on any CPU (`< 3%` CPU usage). |
+| **Sherpa-ONNX** | **89.0%** | ~80–140ms | 100% Offline | Fast streaming ONNX transducer for responsive low-resource CPU captioning. |
+| **NVIDIA Parakeet** | **92.0%** | ~90–150ms | 100% Offline | High-accuracy offline NeMo/ONNX acoustic model for fast local English transcription. |
+| **SenseVoice** | **90.5%** | ~80–140ms | 100% Offline | Multilingual offline ONNX engine with acoustic event awareness (music/applause detection). |
+| **Local Moonshine** | **89.5%** | ~120–200ms | 100% Offline | Lightweight neural transformer (~5x faster than Whisper). *Optional: requires `pip install -r requirements-moonshine.txt` on Python `< 3.13`.* |
 | **Google Cloud STT** | **92.1%** | ~250–400ms | Cloud AI | Enterprise streaming (Chirp v2) with custom speech context phrase boosting. |
 | **Bandwidth Labs Live STT** | **90.0%** | ~200–350ms | Cloud AI | Low-latency cloud WebSocket streaming engine from labs.bandwidth.com. |
 | **Google Web Speech** | **85.0%** | ~400–800ms | Free Cloud | Zero-setup fallback engine (requires active internet connection). |
 
 ### How to Switch Engines
-1. In the Dashboard, open the **Audio & Engine** tab.
+1. In the Dashboard, open the **🎙️ Audio & Engine** tab.
 2. Select your desired engine from the **Speech-to-Text Engine** dropdown.
-3. If using a cloud engine (like Gemini or Bandwidth), enter your API key in the designated input field.
+3. If using **Gemini 3.5 Transcribe Live**, paste your Google AI Studio key in the Dashboard UI or set the `GEMINI_API_KEY` OS environment variable before launching *(note: `.env` files are not auto-loaded)*. For Bandwidth Labs, enter your key in its settings field or set `BANDWIDTH_API_KEY`.
 4. Click **Save Audio & Engine Settings**.
 5. The audio pipeline immediately transitions to the new model in the background without dropping WebSocket connections.
 
@@ -109,7 +121,7 @@ VoxStream integrates directly into OBS Studio via two browser elements:
 
 ### 1. In-OBS Control Panel Dock (Recommended)
 Embed the full VoxStream dashboard right into your OBS window alongside your Audio Mixer and Scene list:
-1. In OBS Studio, open the top menu: **Docks Custom Browser Docks...**
+1. In OBS Studio, open the top menu: **Docks → Custom Browser Docks...**
 2. In the **Dock Name** column, type: `VoxStream Dock`
 3. In the **URL** column, enter:
    ```
@@ -160,7 +172,7 @@ The `/display` URL provides a universal, mobile-optimized live teleprompter and 
 ```
 
 ### Sharing with Mobile Devices via QR Code
-1. In the **Dashboard header**, click the **`Share Captions QR`** button (or click **`Share`** directly on the `/display` page).
+1. In the **Dashboard header**, click the **`📲 QR`** button (or click **`Share`** directly on the `/display` page).
 2. A QR code modal will appear containing the machine's local Wi-Fi IP (e.g., `http://192.168.1.150:8765/display`).
 3. Point any smartphone, iPad, or tablet camera at the QR code to join instantly!
 4. *(Optional)* Select a target language dropdown before scanning (e.g., Spanish or French) to launch the screen locked to that language track.
@@ -168,7 +180,7 @@ The `/display` URL provides a universal, mobile-optimized live teleprompter and 
 ### Installing as a Progressive Web App (PWA)
 You can install the Stage Display as a standalone app on iPads, iPhones, Android devices, and laptops:
 1. Open the `/display` page in Safari (iOS) or Chrome (Android/Desktop).
-2. Click **Settings** in the top bar and tap **Install Stage Display PWA** (or tap Safari's **Share Add to Home Screen**).
+2. Tap the **`Install App`** button in the top bar (or tap Safari's **Share → Add to Home Screen**).
 3. The display will launch in full-screen standalone mode with no browser tabs or URL bars.
 
 ### Automatic Screen Wake Lock
@@ -194,7 +206,7 @@ VoxStream includes dedicated reading tools designed according to **WCAG 2.2 AAA*
 * **What it does**: Expands letter spacing (`+0.06em`), word spacing (`+0.15em`), and line height (`1.65x`) to eliminate crowded text without altering font choices.
 
 ### Slow Down Text (Paced Reading)
-* **What it does**: Acts as a buffer governor for rapid speech. Delivers words at a comfortable reading pace (~135 WPM) and holds completed thoughts on screen for **10.0 seconds** before cycling.
+* **What it does**: Acts as a buffer governor for rapid speech. Delivers words at a comfortable reading pace (~140 WPM) and holds completed thoughts on screen for **10.0 seconds** before cycling.
 
 ### Dyslexia-Aid Fonts
 Select from tested typography directly in the styling controls:
@@ -251,10 +263,10 @@ Instead of (or in addition to) burning captions into the video image, VoxStream 
 
 ### How to Enable CEA-608 Captions
 1. In OBS Studio, enable the WebSocket server:
-   - Go to: **Tools WebSocket Server Settings**.
+   - Go to: **Tools → WebSocket Server Settings**.
    - Check **Enable WebSocket server** (Server Port: `4455`).
    - Note your Server Password.
-2. In the VoxStream Dashboard, navigate to **Tab 5: Settings / OBS Integration**.
+2. In the VoxStream Dashboard, navigate to **`📺 OBS Projectors`** (Tab 9).
 3. Under **OBS WebSocket Settings**:
    - Host: `127.0.0.1` | Port: `4455`
    - Enter your OBS WebSocket password.
@@ -269,10 +281,10 @@ Instead of (or in addition to) burning captions into the video image, VoxStream 
 VoxStream records synchronized sidecar subtitle files while you broadcast:
 
 ### 1. Recording Live Subtitles (.SRT & .VTT)
-* In the Dashboard header, click **`REC Sidecar`**.
+* In the Dashboard header, click **`⏺ REC`**.
 * The button turns red (`REC 00:00 (0)`) and tracks elapsed time and line count.
-* When your service or stream finishes, click **`Stop REC`**.
-* The completed `.srt` and `.vtt` files are saved to the `recordings/` folder, ready for direct upload to YouTube, Vimeo, or video editing software (Premiere Pro, DaVinci Resolve, Final Cut Pro).
+* When your service or stream finishes, click **`⏺ REC`** again to stop recording.
+* By default, `.srt` subtitle files are saved to `~/Videos` (Windows/Linux) or `~/Movies` (macOS), falling back to `recordings/` if that folder does not exist (`.vtt` is also supported via format settings or **📜 Transcripts** export), ready for YouTube, Vimeo, or video editing software (Premiere Pro, DaVinci Resolve, Final Cut Pro).
 
 ### 2. Automated YouTube Chapter Generation
 VoxStream automatically tracks scripture citations and topic breaks throughout the service. In the **Transcript & Export** tab:
@@ -305,7 +317,9 @@ Session statistics track total words spoken, active minutes, and session average
 ## Keyboard Hotkeys & Stream Deck Automation
 
 ### Keyboard Shortcuts
-When viewing the **Dashboard** or the **Stage Display (`/display`)**:
+
+#### Stage Display (`/display`) Hotkeys
+When viewing the **Stage Display (`/display`)**:
 
 | Key | Action | Description |
 | :---: | :--- | :--- |
@@ -316,6 +330,18 @@ When viewing the **Dashboard** or the **Stage Display (`/display`)**:
 | `-` / `_` | **Decrease Font** | Scales down caption typography size. |
 | `F11` | **Fullscreen** | Toggles browser full-screen mode. |
 | `Esc` | **Close Modal** | Closes any open modal dialog (Share, Settings, QR). |
+
+#### Control Dashboard (`/dashboard`) Hotkeys
+When viewing the **Control Dashboard (`/dashboard`)** with focus outside text inputs:
+
+| Key | Action | Description |
+| :---: | :--- | :--- |
+| `Space` | **Start / Stop Captions** | Toggles the active speech recognition engine on or off. |
+| `C` | **Panic Wipe** | Immediately clears live captions across all connected screens. |
+| `E` | **Focus Engine Selector** | Moves keyboard focus to the Speech-to-Text Engine dropdown. |
+| `S` | **Feature Settings** | Opens/closes the Feature Settings modal. |
+| `?` | **Keyboard Shortcuts** | Opens/closes the Dashboard Keyboard Shortcuts reference modal. |
+| `Esc` | **Close Modal** | Closes any open modal dialog (QR, Gemini Key, Settings, Shortcuts, Scheduler). |
 
 ### Stream Deck & Bitfocus Companion Integration
 You can control VoxStream from hardware broadcast controllers using HTTP REST calls:
@@ -379,7 +405,7 @@ VoxStream includes optional, first-class integration with **Caddy**, a modern, h
   ```
   Would you like to install & enable Caddy with local SSL? [Y/n]
   ```
-* **In the Dashboard**: Navigate to **Tab 5: Advanced Settings** **Caddy Reverse Proxy & Local SSL**:
+* **In the Dashboard**: Navigate to **`⚡ API & Docks`** (Tab 12) → **🔒 Caddy Reverse Proxy & Local SSL**:
   * Click **Download Caddy** if not installed.
   * Click **Start Caddy** or **Stop Caddy** to toggle on-demand.
   * Click **Trust Local CA** to register the root certificate in your host OS certificate store.
@@ -398,18 +424,21 @@ VoxStream includes optional, first-class integration with **Caddy**, a modern, h
 ### Q2: Phones cannot connect to the QR code on local Wi-Fi.
 * Ensure the mobile device is connected to the **same local Wi-Fi network** as the host PC (not cellular LTE/5G).
 * Verify your host computer's firewall allows incoming connections on port `8765`.
-  * *Windows*: Allow `python.exe` through Windows Defender Firewall for Private Networks.
-  * *macOS*: System Settings Network Firewall allow incoming connections for Python.
+  * *Windows*: If you skipped the UAC prompt during setup, run **`setup_firewall.bat`** as Administrator (or allow `python.exe` through Windows Defender Firewall for Private Networks).
+  * *macOS*: **System Settings → Network → Firewall** → allow incoming connections for Python.
 
 ### Q3: How do I change the font size or position of captions in OBS?
-* Open the **Dashboard** **Tab 1: OBS & Captions Live Preview**.
+* Open the **Dashboard** → **`🎬 OBS Caption Overlay`** (Tab 1).
 * Adjust the **Font Size**, **Line Spacing**, **Bottom Margin**, or **Max Lines** sliders.
 * All changes update in OBS in real time without refreshing the source!
 
-### Q4: Can I use VoxStream completely offline without internet?
-* **Yes!** When using **Local Faster-Whisper**, **Local Moonshine**, or **Local Vosk**, all speech recognition, smart punctuation, church lexicon processing, and Bible scripture lookups run 100% locally on your computer with zero internet access required.
+### Q4: No audio is registering on macOS (VU meter stays at `-∞ dB`).
+* Verify in macOS **System Settings → Privacy & Security → Microphone** that **Terminal** (or Python / your code editor) is toggled **ON**, and select your microphone under **🎙️ Audio & Engine** in the Dashboard.
 
-### Q5: How do I update VoxStream when a new version is released?
+### Q5: Can I use VoxStream completely offline without internet?
+* **Yes!** When using **Local Faster-Whisper**, **Local Vosk**, **Sherpa-ONNX**, **NVIDIA Parakeet**, **SenseVoice**, or **Local Moonshine**, all speech recognition, smart punctuation, church lexicon processing, and Bible scripture lookups run 100% locally on your computer with zero internet access required.
+
+### Q6: How do I update VoxStream when a new version is released?
 * When an update is available, a green **`Update Available`** button will appear in the Dashboard header.
 * Click it, or pull the latest changes via git:
   ```bash

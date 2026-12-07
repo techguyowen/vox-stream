@@ -123,7 +123,7 @@ fi
 # STEP 7: Permissions & Audio Check
 # ------------------------------------------------------------------------------
 echo -e "${CYAN}[7/8] Setting permissions & verifying audio devices...${NC}"
-chmod +x run_captioner.sh setup_mac.sh setup_linux.sh uninstall_mac.sh uninstall_linux.sh 2>/dev/null || true
+chmod +x run_captioner.sh run_launcher.sh setup_mac.sh setup_linux.sh uninstall_mac.sh uninstall_linux.sh 2>/dev/null || true
 
 echo ""
 echo -e "${CYAN}======================================================${NC}"

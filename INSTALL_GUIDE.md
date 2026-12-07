@@ -7,30 +7,33 @@ This step-by-step guide walks you through setting up the **VoxStream Real-Time L
 ---
 
 ## Table of Contents
-1. [Prerequisites](#-1-prerequisites)
-2. [Step 1: Installation & Launch](#-step-1-installation--launch)
-   - [macOS / Linux Installation](#-macos--linux-setup)
-   - [Windows Installation](#-windows-setup)
-3. [Step 2: Choosing Your Speech Engine](#-step-2-choosing-your-speech-engine)
-   - [Option A: Vosk (Ultra-Fast CPU Streaming - Zero Latency)](#option-a-vosk-kaldi-ultra-fast-cpu-streaming)
-   - [Option B: Local Moonshine (Fast Offline Neural Model - Mac GPU / MPS)](#option-b-local-moonshine-fast-offline-ai--mac-gpu-mps)
+1. [Prerequisites](#1-prerequisites)
+2. [Step 1: Installation & Launch](#step-1-installation--launch)
+   - [macOS Setup](#macos-setup)
+   - [Linux Setup](#linux-setup)
+   - [Windows Setup](#windows-setup)
+3. [Step 2: Choosing Your Speech Engine](#step-2-choosing-your-speech-engine)
+   - [Option A: Vosk (Kaldi) (Ultra-Fast CPU Streaming)](#option-a-vosk-kaldi-ultra-fast-cpu-streaming-lowest-latency)
+   - [Option B: Local Moonshine (Fast Offline AI — Mac GPU / MPS)](#option-b-local-moonshine-fast-offline-ai--mac-gpu--mps)
    - [Option C: Google Gemini 3.5 Transcribe Live](#option-c-google-gemini-35-transcribe-live)
-   - [Option D: Local Faster-Whisper (NVIDIA GPU / CUDA)](#option-d-local-faster-whisper-nvidia-gpu)
-   - [Option E: Google Speech (100% Free / Zero-Setup)](#option-e-google-speech-recognition-100-free--zero-setup)
+   - [Option D: Local Faster-Whisper (NVIDIA GPU)](#option-d-local-faster-whisper-nvidia-gpu)
+   - [Option E: Google Speech Recognition (100% Free / Zero-Setup)](#option-e-google-speech-recognition-100-free--zero-setup)
    - [Option F: Bandwidth Labs Live STT (Streaming Cloud)](#option-f-bandwidth-labs-live-stt-streaming-cloud)
-4. [Step 3: Setting Up OBS Studio](#-step-3-setting-up-obs-studio)
-   - [Add the In-OBS Control Dock](#a-add-the-in-obs-control-dock-recommended)
-   - [Add the Transparent Stream Overlay](#b-add-the-transparent-stream-overlay)
-   - [Enable Native Closed Captions (YouTube & Twitch [CC])](#c-enable-youtube--twitch-closed-captions-native-cc-button-)
-   - [Enable Zero-Touch Auto-Start with OBS](#d-enable-zero-touch-auto-start-with-obs-launch-when-obs-opens-)
-5. [Step 4: PWA Stage Confidence Monitor & Multi-Device Setup](#-step-4-pwa-stage-confidence-monitor--multi-device-setup)
-   - [Accessing on Local Wi-Fi / Network](#1-accessing-on-local-wi-fi--network)
-   - [Installing as a PWA (iPad, iPhone, Android, Laptop)](#2-installing-as-a-pwa-standalone-app)
-   - [2 Tailored Display Modes](#3-choosing-a-display-mode)
-   - [Screen Wake Lock (No Sleep on Stage)](#4-automatic-screen-wake-lock)
-6. [Step 5: Customizing Filters, Glossary & Themes](#-step-5-customizing-filters-glossary--themes)
-7. [macOS Specific Tips & Audio Routing](#-macos-specific-tips--audio-routing)
-8. [Troubleshooting & FAQs](#-troubleshooting--faqs)
+4. [Step 3: Setting Up OBS Studio](#step-3-setting-up-obs-studio)
+   - [A. Add the In-OBS Control Dock (Recommended)](#a-add-the-in-obs-control-dock-recommended)
+   - [B. Add the Transparent Stream Overlay (Live Captions)](#b-add-the-transparent-stream-overlay-live-captions)
+   - [C. Add the Dedicated Scripture Overlay (Pure Bible Passages)](#c-add-the-dedicated-scripture-overlay-pure-bible-passages)
+   - [D. Enable YouTube & Twitch Closed Captions (Native [CC] Button)](#d-enable-youtube--twitch-closed-captions-native-cc-button)
+   - [E. Enable Zero-Touch Auto-Start with OBS (Launch when OBS Opens)](#e-enable-zero-touch-auto-start-with-obs-launch-when-obs-opens)
+5. [Step 4: Live Read-Along Display & Multi-Device Accessibility](#step-4-live-read-along-display--multi-device-accessibility)
+   - [1. Accessing on Local Wi-Fi / Network](#1-accessing-on-local-wi-fi--network-zero-internet-required)
+   - [2. Installing as a PWA (Standalone App)](#2-installing-as-a-pwa-standalone-app)
+   - [3. Choosing a Display Mode](#3-choosing-a-display-mode)
+   - [4. Automatic Screen Wake Lock](#4-automatic-screen-wake-lock)
+   - [5. Visual Aid & Reading Comfort Controls](#5-visual-aid--reading-comfort-controls)
+6. [Step 5: Customizing Filters, Glossary & Themes](#step-5-customizing-filters-glossary--themes)
+7. [macOS Specific Tips & Audio Routing](#macos-specific-tips--audio-routing)
+8. [Troubleshooting & FAQs](#troubleshooting--faqs)
 
 ---
 
@@ -41,30 +44,51 @@ This step-by-step guide walks you through setting up the **VoxStream Real-Time L
   * **Windows**: Windows 10 or 11 (64-bit).
   * **Linux**: Ubuntu 20.04+, Debian, Fedora, Arch.
 * **OBS Studio**: OBS Studio 28.0 or newer (OBS WebSocket v5 is built-in by default).
-* **Python**: Python 3.9, 3.10, 3.11, or 3.12.
+* **Python**: `Python 3.10+` (`3.10–3.12` recommended; optional Local Moonshine requires Python `< 3.13` via `requirements-moonshine.txt`).
 
 ---
 
 ## Step 1: Installation & Launch
 
-### macOS & Linux Setup
+### macOS Setup
 
 1. Open **Terminal** and navigate to the project directory:
    ```bash
    git clone https://github.com/techguyowen/vox-stream.git
    cd vox-stream
    ```
-2. Run the automated setup script:
+2. Run the macOS setup script:
    ```bash
    ./setup_mac.sh
    ```
-   *(This script automatically checks Python, initializes the isolated `.venv` environment, and installs all required dependencies).*
-
+   *(Checks Python 3.10+, initializes `.venv`, installs dependencies, detects Apple Silicon MPS, and optionally configures Caddy SSL).*
 3. Start VoxStream:
    ```bash
-   ./run_captioner.sh
+   ./run_launcher.sh
    ```
-   *(Leave this running in Terminal. You can now access the Web Dashboard at `http://127.0.0.1:8765/dashboard`)*.
+   *(Opens the Desktop Control Center; or use `./run_captioner.sh` for direct console mode. Access the Web Dashboard at `http://127.0.0.1:8765/dashboard`.)*
+
+---
+
+### Linux Setup
+
+1. Install the required system packages (`libportaudio2`, `ffmpeg`, `python3-venv`) for your distribution:
+   ```bash
+   # Debian / Ubuntu
+   sudo apt update && sudo apt install -y python3-venv python3-pip libportaudio2 ffmpeg git
+   ```
+   *(Fedora/RHEL: `sudo dnf install -y python3-pip portaudio ffmpeg git`; Arch: `sudo pacman -S --needed python python-pip portaudio ffmpeg git`.)*
+2. Clone the repository and run the Linux setup script:
+   ```bash
+   git clone https://github.com/techguyowen/vox-stream.git
+   cd vox-stream
+   ./setup_linux.sh
+   ```
+3. Start VoxStream:
+   ```bash
+   ./run_launcher.sh
+   ```
+   *(Opens the Desktop Control Center; or use `./run_captioner.sh` for direct console mode. Access the Web Dashboard at `http://127.0.0.1:8765/dashboard`.)*
 
 ---
 
@@ -75,7 +99,7 @@ This step-by-step guide walks you through setting up the **VoxStream Real-Time L
    ```cmd
    setup_windows.bat
    ```
-   *(If Python is missing, the script will automatically install Python 3.11 for you via `winget`, set up `.venv`, and install dependencies).*
+   *(If Python is missing, the script will automatically install Python 3.11 for you via `winget`, set up `.venv`, and install dependencies. If you skipped the UAC prompt during setup and phones/tablets cannot connect over Wi-Fi, run `setup_firewall.bat` as Administrator to open port `8765`.)*
 
 3. Start VoxStream:
    - **Option A (Desktop App & Control Center - Recommended)**:
@@ -117,6 +141,10 @@ You can select and configure your engine directly in the **Web Control Dashboard
 
 ### Option B: Local Moonshine (Fast Offline AI — Mac GPU / MPS)
 * **Best for**: 100% offline, private neural transcription that is **~5x faster than Whisper**.
+* **Optional Installation**: Local Moonshine is **not** installed by `requirements.txt`. On **Python `< 3.13`**, install its optional dependencies inside your `.venv`:
+  ```bash
+  pip install -r requirements-moonshine.txt
+  ```
 * **Hardware Acceleration**:
   * **On Mac**: Automatically utilizes Apple Silicon GPU/Neural Engine via PyTorch **MPS (Metal Performance Shaders)**.
   * **On Windows/Linux**: Uses NVIDIA CUDA GPU or CPU.
@@ -127,11 +155,15 @@ You can select and configure your engine directly in the **Web Control Dashboard
 ---
 
 ### Option C: Google Gemini 3.5 Transcribe Live
+
+> **Heavily Engineered Flagship Production Engine:** Significant engineering work has gone into **Gemini 3.5 Transcribe Live (`gemini-3.5-transcribe-live`)** to make it rock-solid for live church services. It features **12-minute seamless WebSocket rotation** (pre-warming replacement connections before session ceilings so sermons never miss a word), **session-cumulative deduplication / replay protection**, and **church & scripture tuning** (custom vocabulary biasing and proper biblical capitalization) at roughly **~\$0.35–\$0.55/hr**.
+
 * **Best for**: State-of-the-art conversational intelligence, custom vocabulary recognition, and automatic removal of filler words (*"ums"* and *"ahs"*).
 * **Setup**:
-  1. Get a free API key at **[Google AI Studio (aistudio.google.com)](https://aistudio.google.com/)**.
-  2. Paste your `AIzaSy...` key in the Web Dashboard under **Gemini 3.5 Transcribe Live Settings**.
-  3. Click **Save Audio & Engine**.
+  1. Get an API key at **[Google AI Studio (aistudio.google.com)](https://aistudio.google.com/)**.
+  2. Supply your `AIzaSy...` key in one of two ways:
+     * **Web Dashboard**: Paste it under **Audio & Engine → Gemini 3.5 Transcribe Live Settings** and click **Save Audio & Engine**.
+     * **OS Environment Variable**: Set `GEMINI_API_KEY` in your shell/system environment before launching VoxStream *(note: `.env` files are **not** auto-loaded)*.
 
 ---
 
@@ -160,7 +192,7 @@ You can select and configure your engine directly in the **Web Control Dashboard
 
 ### A. Add the In-OBS Control Dock (Recommended)
 This puts the live control dashboard, microphone VU meter, and status controls directly inside OBS:
-1. In OBS Studio, open the top menu: **Docks Custom Browser Docks...**
+1. In OBS Studio, open the top menu: **Docks → Custom Browser Docks...**
 2. In the table:
    * **Dock Name**: `Live Captions`
    * **URL**: `http://127.0.0.1:8765/dashboard`
@@ -183,7 +215,9 @@ This puts the live control dashboard, microphone VU meter, and status controls d
 
 ---
 
-### C. Add the Dedicated Scripture Overlay (Pure Bible Passages) If you want an isolated lower-third specifically for **Bible Passages & Scripture Verses** (with zero speech captions appearing on it):
+### C. Add the Dedicated Scripture Overlay (Pure Bible Passages)
+
+If you want an isolated lower-third specifically for **Bible Passages & Scripture Verses** (with zero speech captions appearing on it):
 1. In OBS Studio, under **Sources**, click **+ Browser**.
 2. Name the source: `Scripture Overlay`.
 3. Set the properties:
@@ -198,9 +232,11 @@ This puts the live control dashboard, microphone VU meter, and status controls d
 
 ---
 
-### D. Enable YouTube & Twitch Closed Captions (Native [CC] Button) To send viewer-toggleable closed captions directly into your YouTube and Twitch video player:
+### D. Enable YouTube & Twitch Closed Captions (Native [CC] Button)
+
+To send viewer-toggleable closed captions directly into your YouTube and Twitch video player:
 1. **In OBS Studio**:
-   * Go to **Tools WebSocket Server Settings**.
+   * Go to **Tools → WebSocket Server Settings**.
    * Check **"Enable WebSocket server"** (Port `4455`).
 2. **In YouTube Studio (Live Control Room)**:
    * Go to your stream's **Stream Settings** tab.
@@ -212,7 +248,9 @@ This puts the live control dashboard, microphone VU meter, and status controls d
 
 ---
 
-### E. Enable Zero-Touch Auto-Start with OBS (Launch when OBS Opens) 1. In OBS Studio, go to **Tools Scripts**.
+### E. Enable Zero-Touch Auto-Start with OBS (Launch when OBS Opens)
+
+1. In OBS Studio, go to **Tools → Scripts**.
 2. Under **Python Settings**, select your Python path.
 3. Click the **Scripts** tab, click **+ (Add Script)**, and choose `obs_script/obs_live_captions.py`.
 4. Check **"Auto-start when OBS launches"** and **"Auto-start when Streaming/Recording starts"**.
@@ -233,13 +271,13 @@ VoxStream automatically binds to `0.0.0.0:8765`, allowing any attendee, student,
 ### 2. Installing as a PWA (Standalone App)
 * **iPad / iPhone (Safari)**:
   1. Open `http://<YOUR_IP>:8765/display` in Safari.
-  2. Tap the **Share** button (`` / `↑`).
+  2. Tap the **Share** button (`⎋` / `↑`).
   3. Tap **"Add to Home Screen"**.
 * **Android (Chrome)**:
   1. Open `http://<YOUR_IP>:8765/display`.
-  2. Tap the **`Install`** button in the top header (or Chrome Menu *"Install App"*).
+  2. Tap the **`Install App`** button in the top header (or Chrome Menu *"Install App"*).
 * **Mac / PC (Chrome / Edge / Brave)**:
-  1. Click the **`Install`** button in the header bar or the install icon in the URL bar to run VoxStream as a separate desktop window.
+  1. Click the **`Install App`** button in the header bar or the install icon in the URL bar to run VoxStream as a separate desktop window.
 
 ---
 
@@ -251,13 +289,13 @@ The display bar includes two dedicated modes:
 ---
 
 ### 4. Automatic Screen Wake Lock
+The display monitor automatically invokes the **Screen Wake Lock API** (with a silent media fallback over HTTP LAN), preventing tablets and phones on podiums or stage stands from dimming or falling asleep during live speech.
+
 ### 5. Visual Aid & Reading Comfort Controls
 On the Stage Display toolbar:
 * **`[ ] Visual Aid Mode`**: 1-click toggle that expands character tracking (`0.06em`), word spacing (`0.15em`), and line height (`1.65x`) while keeping your custom font and theme active.
-* **`[ ] Slow Down Text`**: Intelligently paces fast speech bursts to a calm **135 WPM** flow and holds completed sentences on screen for **10.0 seconds** to eliminate reading fatigue.
-* **`⬇Jump to Live` Button**: When scrolling up to review earlier notes, auto-scroll pauses so your view stays undisturbed. A floating button appears at the bottom right to smoothly glide back to the live words.
-
-The display monitor automatically invokes the **Screen Wake Lock API**, preventing tablets and phones on podiums or stage stands from dimming or falling asleep during live speech.
+* **`[ ] Slow Down Text`**: Intelligently paces fast speech bursts to a calm **140 WPM** flow and holds completed sentences on screen for **10.0 seconds** to eliminate reading fatigue.
+* **`⬇ Jump to Live` Button**: When scrolling up to review earlier notes, auto-scroll pauses so your view stays undisturbed. A floating button appears at the bottom right to smoothly glide back to the live words.
 
 ---
 
@@ -274,7 +312,7 @@ Open the Web Dashboard (`/dashboard`):
 * Religious and sacred names (*"Jesus Christ"*, *"God"*, *"Lord"*, *"scripture"*, *"worship"*) are whitelisted and protected from censorship.
 
 ### 3. Style & Themes Tab
-* Select from 1-click theme presets (*Modern Clean, Broadcast Lower-Third, Sanctuary & Worship, Corporate Keynote, Minimal Cinema, Stage Confidence, Editorial Talk Show, Classic Broadcast CEA-708*).
+* Select from 1-click theme presets (*Modern Glass, Broadcast Lower-Third, Sanctuary & Worship, Corporate Keynote, Minimalist Cinema, Stage Confidence Monitor, Editorial Serif, Classic Broadcast CEA-708*).
 * Customize fonts (Google Fonts), font sizes, text stroke, highlight colors, and word-pop animations.
 
 ---
@@ -284,7 +322,7 @@ Open the Web Dashboard (`/dashboard`):
 ### 1. Microphone Permissions in macOS
 When launching VoxStream for the first time on macOS:
 * If prompted, click **Allow** to give Terminal / Python access to the microphone.
-* If audio is not picking up, verify in macOS **System Settings Privacy & Security Microphone** that **Terminal** (or your code editor) is toggled **ON**.
+* If audio is not picking up, verify in macOS **System Settings → Privacy & Security → Microphone** that **Terminal** (or your code editor) is toggled **ON**.
 
 ### 2. Capturing Audio from Mixing Consoles & USB Interfaces
 * macOS CoreAudio supports USB mixers and audio interfaces (Focusrite Scarlett, Behringer X32/Wing, Rode, PreSonus, Yamaha) natively without third-party drivers.
@@ -293,7 +331,7 @@ When launching VoxStream for the first time on macOS:
 ### 3. Capturing OBS Audio Output on macOS (Virtual Routing)
 * If you want VoxStream to capture audio being monitored out of OBS on macOS:
   1. Install the free [BlackHole 2ch](https://existential.audio/blackhole/) virtual audio driver.
-  2. In OBS: Go to **Settings Audio Advanced Monitoring Device** and select **BlackHole 2ch**.
+  2. In OBS: Go to **Settings → Audio → Advanced → Monitoring Device** and select **BlackHole 2ch**.
   3. In VoxStream Dashboard: Select **BlackHole 2ch** as your Audio Input Device.
 
 ---

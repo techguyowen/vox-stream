@@ -6,7 +6,7 @@
 
 [![Release](https://img.shields.io/github/v/release/techguyowen/vox-stream?color=0ea5e9&label=release)](https://github.com/techguyowen/vox-stream/releases)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776ab.svg)](https://www.python.org/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](https://www.python.org/)
 [![OBS Studio](https://img.shields.io/badge/OBS%20Studio-28.0%2B-darkgreen.svg)](https://obsproject.com/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#quick-start--installation)
 [![PWA Ready](https://img.shields.io/badge/PWA-Ready-10b981.svg)](#2-live-read-along-display--stage-monitor-display)
@@ -60,7 +60,7 @@ It combines **10 hot-switchable speech recognition engines** (offline & cloud), 
 | **Speech Engines (10)** | Local Faster-Whisper, Gemini 3.5 Transcribe Live, Vosk, Sherpa-ONNX, NVIDIA Parakeet, SenseVoice, Moonshine, Google Cloud STT, Bandwidth Labs, Google Web Speech |
 | **Automatic Offline Failover** | Instant failover to local offline STT (Vosk/Whisper) if venue internet drops, with automatic background recovery when cloud connectivity returns |
 | **Multi-User Audience Display** | Supports **200+ simultaneous phones/tablets** on local Wi-Fi (`/display`) with `< 1 ms` English fast-path fan-out and delta transcript catch-up on reconnect |
-| **Multi-Language & Interpreter** | 30+ simultaneous text translation languages (Google, Offline NLLB-200, Gemini) + optional Gemini Live bidirectional **In-Ear Audio Interpreter** |
+| **Multi-Language & Interpreter** | 20 simultaneous text translation languages in `/display` UI (`200` via offline NLLB-200, plus Google Translate & Gemini) + optional Gemini Live bidirectional **In-Ear Audio Interpreter** |
 | **Offline Bible Engine** | Sub-millisecond lookup across all 66 books in **BSB (ESV-style)**, **WEB (NIV-style)**, and **KJV**, with stateful chapter context tracking |
 | **Worship Auto-Mute** | Syncs with **ProPresenter 7** and **Faithlife Proclaim** (plus real-time acoustic music detection and OBS scene triggers) to pause captions during singing |
 | **Broadcast Outputs** | Transparent OBS Browser Overlay (`/`), Native **CEA-608/708** embedded stream captions (YouTube/Twitch `[CC]` button), Twitch Chat Bot, and synchronized `.srt`/`.vtt` sidecar recording |
@@ -73,7 +73,9 @@ It combines **10 hot-switchable speech recognition engines** (offline & cloud), 
 ### Prerequisites
 * **OBS Studio**: `28.0+` (`30.0+` recommended).
 * **OS**: Windows 10/11 (x64), macOS 12+ (Apple Silicon & Intel), or Linux.
+* **Python**: `Python 3.10+` (`3.10–3.12` recommended; optional Local Moonshine requires `< 3.13` via `requirements-moonshine.txt`).
 * **Windows**: Zero manual prerequisites—`setup_windows.bat` automatically installs Python 3.11, Git, and the Visual C++ Runtime if missing.
+* **API Keys (Optional — Cloud Engines)**: For **Gemini 3.5 Transcribe Live**, set your Google AI Studio key in the Dashboard UI (**Audio & Engine**) or via the `GEMINI_API_KEY` OS environment variable (note: `.env` files are not auto-loaded).
 
 ### Windows (1-Click Turnkey Installer)
 
@@ -83,7 +85,7 @@ cd vox-stream
 setup_windows.bat
 ```
 
-1. **Double-click `setup_windows.bat`**: Creates an isolated `.venv`, installs GPU acceleration (NVIDIA CUDA or AMD DirectML), pre-caches offline speech models, configures Windows Firewall & microphone privacy permissions, and creates **Desktop**, **Start Menu**, and **Windows Startup** shortcuts.
+1. **Double-click `setup_windows.bat`**: Creates an isolated `.venv`, installs GPU acceleration (NVIDIA CUDA or AMD DirectML), pre-caches offline speech models, configures Windows Firewall & microphone privacy permissions, and creates **Desktop**, **Start Menu**, and **Windows Startup** shortcuts. *(If you skipped the UAC prompt during setup and phones/tablets cannot connect over LAN, run `setup_firewall.bat` as Administrator to open port `8765`.)*
 2. **Launch VoxStream**:
    * **Desktop Control Center**: Double-click the **VoxStream** icon on your Desktop (or `VoxStream.vbs` for a windowless console launch).
    * **Auto-Opens Dashboard**: Automatically opens `http://127.0.0.1:8765/dashboard` in your default browser on startup.
@@ -94,10 +96,11 @@ setup_windows.bat
 git clone https://github.com/techguyowen/vox-stream.git
 cd vox-stream
 ./setup_mac.sh
-./run_captioner.sh
+./run_launcher.sh   # Desktop Control Center (or ./run_captioner.sh for console mode)
 ```
 
 * Creates `.venv`, configures Apple Silicon (`mps`) / CoreAudio dependencies, and supports 1-click `~/Desktop/VoxStream.command` and `LaunchAgent` login auto-start from the Control Center.
+* **macOS Microphone Permissions**: On first launch, click **Allow** when macOS asks for microphone access. If no audio registers, enable your Terminal app (or Python) under **System Settings → Privacy & Security → Microphone**.
 
 ### Linux (Ubuntu, Debian, Fedora, Arch)
 
@@ -108,7 +111,7 @@ sudo apt update && sudo apt install -y python3-venv python3-pip libportaudio2 ff
 git clone https://github.com/techguyowen/vox-stream.git
 cd vox-stream
 ./setup_linux.sh
-./run_captioner.sh
+./run_launcher.sh   # Desktop Control Center (or ./run_captioner.sh for console mode)
 ```
 
 <details>
@@ -123,6 +126,8 @@ source .venv/bin/activate        # macOS / Linux
 # 2. Install dependencies
 pip install --upgrade pip
 pip install -r requirements.txt
+# Optional: Local Moonshine engine (requires Python < 3.13)
+# pip install -r requirements-moonshine.txt
 
 # 3. Copy default configuration and run
 cp config.json.example config.json
@@ -131,7 +136,7 @@ python -m obs_captioner.main
 
 | Category | Packages / Components | Purpose |
 | :--- | :--- | :--- |
-| **Speech Recognition** | `faster-whisper`, `vosk`, `sherpa-onnx`, `useful-moonshine`, `google-genai`, `google-cloud-speech` | Offline & cloud streaming STT engines |
+| **Speech Recognition** | `faster-whisper`, `vosk`, `sherpa-onnx`, `google-genai`, `google-cloud-speech` *(plus optional `useful-moonshine` via `requirements-moonshine.txt` on Python `< 3.13`)* | Offline & cloud streaming STT engines |
 | **GPU & VAD** | `torch`, `onnxruntime`, `nvidia-cublas-cu12`, `nvidia-cudnn-cu12`, `torch-directml` | CUDA, DirectML, Apple MPS, and Silero VAD v5 |
 | **Audio & Web** | `sounddevice`, `numpy`, `scipy`, `aiohttp`, `websockets`, `obsws-python`, `pystray`, `psutil` | Low-latency audio capture, WebSockets, OBS v5 RPC, and system tray |
 
@@ -159,15 +164,18 @@ Once VoxStream is running, open any of the following interfaces on the host PC o
 
 ### 1. Multi-Tier Speech Recognition Engines
 
+> **Flagship Live Production Engine — Gemini 3.5 Transcribe Live (`gemini-3.5-transcribe-live`):**  
+> **Gemini 3.5 Transcribe Live** is the most heavily engineered and battle-tested engine in VoxStream, purpose-built for live church services. It delivers real-time WebSocket streaming, **seamless 12-minute hot-handoff WebSocket rotation** (pre-warming a replacement socket before session limits so sermons never drop a word), **session-cumulative replay protection**, **church lexicon & scripture awareness** (custom vocabulary biasing and proper biblical capitalization), and **~\$0.35–\$0.55/hr** typical operating cost. Supply your key in the Dashboard UI (**Audio & Engine**) or via the `GEMINI_API_KEY` OS environment variable (note: `.env` files are not auto-loaded).
+
 Switch engines live from the dashboard without restarting OBS or dropping connected viewers:
 
 | Engine | Mode | Latency | Best For |
 | :--- | :--- | :--- | :--- |
-| **Gemini 3.5 Transcribe Live** | Cloud WebSocket | `~180 ms` | Highest accuracy (`98.4%`), smart disfluency cleanup, custom church vocabulary prompting |
+| **Gemini 3.5 Transcribe Live** | Cloud WebSocket | `~180 ms` | **Flagship Sunday Engine (`98.4%`)**: 12-min hot-handoff rotation, replay protection, disfluency cleanup, church lexicon & scripture awareness (~\$0.35–\$0.55/hr) |
 | **Local Faster-Whisper** | 100% Offline (CUDA / CPU) | `~450 ms` | **#1 Offline Champion (`91.7%`)**—recognizes complex biblical names (*Melchizedek, Nebuchadnezzar*) with zero cloud keys |
 | **Local Vosk / Kaldi** | 100% Offline (CPU) | `~30 ms` | Instant syllable-by-syllable confidence monitor feedback & ultra-lightweight emergency fallback |
 | **Sherpa-ONNX / Parakeet / SenseVoice** | 100% Offline (ONNX) | `~80–150 ms` | Fast streaming transducer models with acoustic event detection (applause/music) |
-| **Local Moonshine** | 100% Offline (ONNX/Torch) | `~120 ms` | Lightweight edge neural transformer for low-power CPUs |
+| **Local Moonshine** | 100% Offline (ONNX/Torch) | `~120 ms` | Lightweight edge neural transformer for low-power CPUs *(optional: `pip install -r requirements-moonshine.txt` on Python `< 3.13`)* |
 | **Google Cloud STT / Bandwidth / Web Speech** | Cloud Streaming | `~150–300 ms` | Enterprise gRPC/WebSocket alternatives |
 
 <p align="center">
@@ -200,7 +208,7 @@ Designed for congregants reading on personal phones, Deaf/Hard-of-Hearing access
 
 ### 3. Multi-Language Translation & Interpreter Mode
 
-* **Simultaneous Multi-Language Routing (30+ Languages)**:
+* **Simultaneous Multi-Language Routing (`20 languages` in `/display` UI; `200` via Offline NLLB-200)**:
   * Every viewer on `/display` independently selects their own language (*Spanish, French, Chinese, Korean, Portuguese, Vietnamese, Arabic, Ukrainian, Russian, German, Tagalog*, etc.).
   * **Zero-Latency English Fast-Path**: English viewers receive captions in `< 1 ms` without waiting on translation tasks.
   * **Deduplicated Parallel Fan-Out**: Server translates each active language once per sentence (`O(languages)` instead of `O(clients)`), backed by a persistent 2-tier L1/L2 disk cache (`translation_cache.json`).
@@ -244,7 +252,7 @@ Prevent song lyrics or worship music from cluttering sermon captions using three
 * **Bionic Reading**: Highlights initial word fixation letters on finalized sentences (zero interim layout jitter) to assist viewers with ADHD and dyslexia.
 * **OpenDyslexic & Lexend Fonts**: Built-in readability typography alongside expanded letter-tracking (`Visual Aid Mode`).
 * **Custom Theme Editor & High-Contrast Presets**: *OLED Black, Black-on-White, High-Vis Yellow on Black, Stage Amber, Slate Blue*, plus a live color picker in `/display`.
-* **Paced Reading (`Slow Down Text`)**: Buffers rapid speech bursts to a steady ~135 WPM reading cadence.
+* **Paced Reading (`Slow Down Text`)**: Buffers rapid speech bursts to a steady ~140 WPM reading cadence.
 * **Speaking Pace (WPM) Telemetry**: Real-time 45-second sliding WPM gauge on the dashboard with speaker pace indicators.
 
 ---
