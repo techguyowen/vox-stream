@@ -1,9 +1,9 @@
 {
-  "version": "1.3.3",
+  "version": "1.3.4",
   "major": 1,
   "minor": 3,
-  "patch": 3,
+  "patch": 4,
   "release_date": "2026-12-10",
-  "codename": "Gemini Transcribe Live 1 Default",
-  "notes": "Switches the default Gemini Live real-time transcription model and canonical fallback to gemini-transcribe-live-1 while keeping gemini-3.5-transcribe-live available as a selectable option."
+  "codename": "Gemini Live 1 Hallucination Filter & Sliding-Window Dedup",
+  "notes": "Filters LLM code/LaTeX/CoT hallucinations on gemini-transcribe-live-1 and adds sliding-window session prefix matching to prevent bulk re-emissions when early turns drop from cumulative checkpoints."
 }

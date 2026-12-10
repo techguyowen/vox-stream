@@ -6,10 +6,10 @@ import re
 from typing import Tuple
 
 # Current application version
-VERSION = "1.3.3"
-VERSION_INFO = (1, 3, 3)
+VERSION = "1.3.4"
+VERSION_INFO = (1, 3, 4)
 RELEASE_DATE = "2026-12-10"
-CODENAME = "Gemini Transcribe Live 1 Default"
+CODENAME = "Gemini Live 1 Hallucination Filter & Sliding-Window Dedup"
 
 
 def parse_version(v_str: str) -> Tuple[int, int, int]:
