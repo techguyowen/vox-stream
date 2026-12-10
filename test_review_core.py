@@ -26,7 +26,11 @@ from obs_captioner.engines.gemini_live import (
     GeminiLiveEngine,
     _TurnStateSnapshot,
 )
-from obs_captioner.formatter import TextFormatter, _get_known_words
+from obs_captioner.formatter import (
+    TextFormatter,
+    _get_known_words,
+    is_hallucinated_or_leaked_text,
+)
 from obs_captioner.history import HistoryEntry, TranscriptHistory
 from obs_captioner.obs.caption_sink import CaptionSink
 from obs_captioner.translation_cache import TranslationDiskCache
@@ -3021,6 +3025,125 @@ class TestGeminiLiveSessionCumulativeCheckpoints(unittest.IsolatedAsyncioTestCas
             drain_session_has_prior_turn=turn_snapshot.session_has_prior_turn,
         )
         self.assertEqual(emitted2, [])
+
+    def test_sliding_window_session_prefix_emits_only_new(self):
+        engine = GeminiLiveEngine(AppConfig())
+        gap = DISCONNECT_DEDUP_WINDOW_SEC + 6.0
+        t0 = 700.0
+        s9 = "Grace transforms how we love and serve one another every single day."
+
+        # Turn 1: finalize S1..S4 via interims, then confirm cumulative checkpoint.
+        ev = engine._segment_streaming_event(
+            " ".join([self.S1, self.S2, self.S3, self.S4])
+            + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0,
+        )
+        self.assertEqual(
+            [e.text for e in ev if e.is_final],
+            [self.S1, self.S2, self.S3, self.S4],
+        )
+        self.assertEqual(
+            engine._segment_streaming_event(
+                " ".join([self.S1, self.S2, self.S3, self.S4]),
+                is_final=True,
+                mono_now=t0 + 1.0,
+            ),
+            [],
+        )
+
+        # Turn 2: finalize S5..S8 via interims.
+        ev = engine._segment_streaming_event(
+            " ".join([self.S5, self.S6, self.S7, self.S8])
+            + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0 + 2.0,
+        )
+        self.assertEqual(
+            [e.text for e in ev if e.is_final],
+            [self.S5, self.S6, self.S7, self.S8],
+        )
+        self.assertTrue(engine._session_has_prior_turn)
+
+        # Sliding-window inputTranscription drops S1..S3 and starts at S4..S8 + S9.
+        ev = engine._segment_streaming_event(
+            " ".join([self.S4, self.S5, self.S6, self.S7, self.S8, s9]),
+            is_final=True,
+            mono_now=t0 + 2.0 + gap,
+        )
+        finals = [e.text for e in ev if e.is_final]
+        self.assertEqual(finals, [s9])
+
+    def test_sliding_window_does_not_swallow_short_mid_session_repeat(self):
+        engine = GeminiLiveEngine(AppConfig())
+        gap = DISCONNECT_DEDUP_WINDOW_SEC + 6.0
+        t0 = 800.0
+
+        # Finalize S1..S3, then "Amen.", then S4..S5 across turns.
+        engine._segment_streaming_event(
+            " ".join([self.S1, self.S2, self.S3, "Amen."])
+            + " Plus more trailing words here",
+            is_final=False,
+            mono_now=t0,
+        )
+        engine._segment_streaming_event(
+            " ".join([self.S1, self.S2, self.S3, "Amen."]),
+            is_final=True,
+            mono_now=t0 + 1.0,
+        )
+        engine._segment_streaming_event(
+            " ".join([self.S4, self.S5]),
+            is_final=True,
+            mono_now=t0 + 2.0,
+        )
+
+        # A fresh short repeat "Amen." outside the dedup window must NOT be swallowed.
+        ev = engine._segment_streaming_event(
+            "Amen.",
+            is_final=True,
+            mono_now=t0 + 2.0 + gap,
+        )
+        self.assertEqual([e.text for e in ev if e.is_final], ["Amen."])
+
+
+class TestHallucinatedCodeMathCotFilter(unittest.TestCase):
+    """Regression: filter LLM code, LaTeX math, and CoT reasoning hallucinations."""
+
+    def test_catches_code_math_and_cot_hallucinations(self):
+        self.assertTrue(is_hallucinated_or_leaked_text("```Python\n import sys"))
+        self.assertTrue(is_hallucinated_or_leaked_text("```Cpp\nios_base::sync_with_stdio(false);"))
+        self.assertTrue(is_hallucinated_or_leaked_text("* *Step 1: Initial Check:* $n=1$"))
+        self.assertTrue(is_hallucinated_or_leaked_text("**Step 2: Consider $n^2$"))
+        self.assertTrue(is_hallucinated_or_leaked_text("1. **Understand the Goal:** Find all pairs."))
+        self.assertTrue(is_hallucinated_or_leaked_text("cin.tie(nullptr);"))
+        self.assertTrue(is_hallucinated_or_leaked_text("def solve():"))
+        self.assertTrue(
+            is_hallucinated_or_leaked_text(
+                "Okay, let's break down the thought process for solving this problem."
+            )
+        )
+        self.assertTrue(
+            is_hallucinated_or_leaked_text(
+                "The problem asks for the number of ways to partition the array."
+            )
+        )
+
+    def test_allows_normal_sermon_speech_with_numbers_and_currency(self):
+        self.assertFalse(
+            is_hallucinated_or_leaked_text(
+                "In Matthew 13:44, Jesus gave $500 worth of mercy."
+            )
+        )
+        self.assertFalse(
+            is_hallucinated_or_leaked_text(
+                "1. First, remember he gave $5 and $10 to those in need."
+            )
+        )
+        self.assertFalse(
+            is_hallucinated_or_leaked_text(
+                "Step 1: Open your Bibles to Psalm 23 and read verse 1."
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -1396,11 +1396,15 @@ class GeminiLiveEngine(BaseSTTEngine):
     ) -> Tuple[str, int]:
         """Strip the session-cumulative finalized prefix from a checkpoint.
 
-        Anchored at index 0 only: never scans for mid-text substring matches,
-        which would falsely swallow repeated phrases in long sessions. Walks
-        cumulative sentence boundaries in lockstep so lagging checkpoints
-        (n_text < n_sess) still strip cleanly and skipped middle interim
-        sentences can be identified by the caller.
+        First anchors at index 0 of the session. If index-0 head overlap is
+        below 0.5 (e.g. when the server slides its transcription window and
+        drops the earliest sentences), searches forward for a finalized sentence
+        start whose 14-token window aligns with ``text``'s head and walks
+        cumulative sentence boundaries from there (requiring >= 2 matched
+        sentences or >= 10 matched words so short fresh repeats like "Amen."
+        are never swallowed). Keeps ``best_sent_idx`` relative to
+        ``session_sentence_tokens`` so skipped-sentence filtering works
+        identically.
         """
         sess_tokens = (
             self._session_finalized_tokens
@@ -1417,11 +1421,6 @@ class GeminiLiveEngine(BaseSTTEngine):
         if n_text == 0:
             return raw, -1
 
-        head_text = tokens[: min(12, n_text)]
-        head_sess = set(sess_tokens[: min(14, n_sess)])
-        if sum(1 for w in head_text if w in head_sess) / len(head_text) < 0.5:
-            return raw, -1
-
         from collections import Counter
 
         sent_tokens_source = (
@@ -1430,82 +1429,117 @@ class GeminiLiveEngine(BaseSTTEngine):
             else session_sentence_tokens
         )
         sent_tokens_list = sent_tokens_source or [sess_tokens]
-        cum_sess: Counter = Counter()
-        cum_text: Counter = Counter()
-        common = 0
-        text_idx = 0
-        b_end = 0
-        drift = 0
+        head_text = tokens[: min(12, n_text)]
+
+        def _walk_from(start_s_idx: int) -> Tuple[int, int]:
+            cum_sess: Counter = Counter()
+            cum_text: Counter = Counter()
+            common = 0
+            text_idx = 0
+            b_end = 0
+            drift = 0
+            local_best_cut = 0
+            local_best_sent_idx = -1
+
+            for s_idx in range(start_s_idx, len(sent_tokens_list)):
+                st = sent_tokens_list[s_idx]
+                for w in st:
+                    prev_s = cum_sess[w]
+                    cum_sess[w] = prev_s + 1
+                    if prev_s < cum_text[w]:
+                        common += 1
+                b_end += len(st)
+
+                est_k = min(n_text, b_end + drift)
+                tol = max(4, len(st) + abs(drift) + 4)
+                k_lo = max(1, b_end + drift - tol)
+                k_hi = min(n_text, b_end + drift + tol)
+                if k_lo > n_text:
+                    break
+                search_lo = max(local_best_cut + 1, k_lo)
+                if search_lo > k_hi:
+                    continue
+
+                chosen_k: Optional[int] = None
+                tail_bonus = 0.0
+                if len(st) >= 2:
+                    t2_0, t2_1 = st[-2], st[-1]
+                    best_dist: Optional[int] = None
+                    for k in range(max(2, search_lo), k_hi + 1):
+                        if tokens[k - 2] == t2_0 and tokens[k - 1] == t2_1:
+                            dist = abs(k - est_k)
+                            if best_dist is None or dist < best_dist:
+                                best_dist = dist
+                                chosen_k = k
+                    if chosen_k is not None:
+                        tail_bonus = 0.15
+
+                if chosen_k is None and st:
+                    t1 = st[-1]
+                    best_dist = None
+                    for k in range(search_lo, k_hi + 1):
+                        if tokens[k - 1] == t1:
+                            dist = abs(k - est_k)
+                            if best_dist is None or dist < best_dist:
+                                best_dist = dist
+                                chosen_k = k
+                    if chosen_k is not None:
+                        tail_bonus = 0.05
+
+                if chosen_k is None:
+                    continue
+
+                while text_idx < chosen_k:
+                    w = tokens[text_idx]
+                    prev_t = cum_text[w]
+                    cum_text[w] = prev_t + 1
+                    if prev_t < cum_sess[w]:
+                        common += 1
+                    text_idx += 1
+                while text_idx > chosen_k:
+                    text_idx -= 1
+                    w = tokens[text_idx]
+                    cur_t = cum_text[w]
+                    cum_text[w] = cur_t - 1
+                    if cur_t <= cum_sess[w]:
+                        common -= 1
+
+                score = common / max(b_end, chosen_k)
+                if score + tail_bonus >= 0.78 and score >= 0.68:
+                    local_best_cut = chosen_k
+                    local_best_sent_idx = s_idx
+                    drift = chosen_k - b_end
+
+            return local_best_cut, local_best_sent_idx
+
         best_cut = 0
         best_sent_idx = -1
 
-        for s_idx, st in enumerate(sent_tokens_list):
-            for w in st:
-                prev_s = cum_sess[w]
-                cum_sess[w] = prev_s + 1
-                if prev_s < cum_text[w]:
-                    common += 1
-            b_end += len(st)
+        head_sess = set(sess_tokens[: min(14, n_sess)])
+        if sum(1 for w in head_text if w in head_sess) / len(head_text) >= 0.5:
+            best_cut, best_sent_idx = _walk_from(0)
 
-            est_k = min(n_text, b_end + drift)
-            tol = max(4, len(st) + abs(drift) + 4)
-            k_lo = max(1, b_end + drift - tol)
-            k_hi = min(n_text, b_end + drift + tol)
-            if k_lo > n_text:
-                break
-            search_lo = max(best_cut + 1, k_lo)
-            if search_lo > k_hi:
-                continue
-
-            chosen_k: Optional[int] = None
-            tail_bonus = 0.0
-            if len(st) >= 2:
-                t2_0, t2_1 = st[-2], st[-1]
-                best_dist: Optional[int] = None
-                for k in range(max(2, search_lo), k_hi + 1):
-                    if tokens[k - 2] == t2_0 and tokens[k - 1] == t2_1:
-                        dist = abs(k - est_k)
-                        if best_dist is None or dist < best_dist:
-                            best_dist = dist
-                            chosen_k = k
-                if chosen_k is not None:
-                    tail_bonus = 0.15
-
-            if chosen_k is None and st:
-                t1 = st[-1]
-                best_dist = None
-                for k in range(search_lo, k_hi + 1):
-                    if tokens[k - 1] == t1:
-                        dist = abs(k - est_k)
-                        if best_dist is None or dist < best_dist:
-                            best_dist = dist
-                            chosen_k = k
-                if chosen_k is not None:
-                    tail_bonus = 0.05
-
-            if chosen_k is None:
-                continue
-
-            while text_idx < chosen_k:
-                w = tokens[text_idx]
-                prev_t = cum_text[w]
-                cum_text[w] = prev_t + 1
-                if prev_t < cum_sess[w]:
-                    common += 1
-                text_idx += 1
-            while text_idx > chosen_k:
-                text_idx -= 1
-                w = tokens[text_idx]
-                cur_t = cum_text[w]
-                cum_text[w] = cur_t - 1
-                if cur_t <= cum_sess[w]:
-                    common -= 1
-
-            score = common / max(b_end, chosen_k)
-            if score + tail_bonus >= 0.78 and score >= 0.68:
-                best_cut = chosen_k
-                best_sent_idx = s_idx
-                drift = chosen_k - b_end
+        if best_cut <= 0 and len(sent_tokens_list) > 1 and n_text >= 2:
+            # Sliding-window fallback: if the server dropped early sentences from
+            # inputTranscription, align against a later finalized sentence start.
+            # Require >= 2 matched sentences or >= 10 matched words so short
+            # fresh repeats ("Amen.", "Thank you.") are never swallowed.
+            b_start = 0
+            for start_s_idx, st in enumerate(sent_tokens_list):
+                if start_s_idx > 0 and (n_sess - b_start) >= 4:
+                    window_sess = set(sess_tokens[b_start : min(b_start + 14, n_sess)])
+                    if sum(1 for w in head_text if w in window_sess) / len(head_text) >= 0.5:
+                        cand_cut, cand_sent_idx = _walk_from(start_s_idx)
+                        matched_sents = (
+                            cand_sent_idx - start_s_idx + 1
+                            if cand_sent_idx >= start_s_idx
+                            else 0
+                        )
+                        if cand_cut > 0 and (matched_sents >= 2 or cand_cut >= 10):
+                            if cand_cut > best_cut:
+                                best_cut = cand_cut
+                                best_sent_idx = cand_sent_idx
+                b_start += len(st)
 
         if best_cut <= 0:
             return raw, -1

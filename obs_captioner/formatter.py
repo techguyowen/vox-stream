@@ -9,6 +9,21 @@ from .church_lexicon import ChurchLexiconFormatter
 _LEAK_BULLET_PREFIX_PATTERN = re.compile(r"^[\u25a0-\u25ff\ufffd\u2022\[\]\s]*['\"]")
 _LEAK_REPR_LIST_PATTERN = re.compile(r"['\"][^'\"]{1,50}['\"]\s*,\s*['\"][^'\"]{1,50}['\"]")
 _LEAK_TOKEN_REPETITION_PATTERN = re.compile(r"\b(\w+)\b(?:\s*[, '\"]+\s*\1\b){3,}", re.IGNORECASE)
+_LEAK_CODE_FENCE_PATTERN = re.compile(r"```")
+_LEAK_MARKDOWN_STEP_PATTERN = re.compile(
+    r"(?:\*\s*\*|\*\*)\s*Step\s+\d+(?:\s*:|\s*\*)|\b\d+\.\s+\*\*[^*\n]{2,80}\*\*",
+    re.IGNORECASE,
+)
+_LEAK_LATEX_MATH_PATTERN = re.compile(
+    r"\$\$[^$\n]+\$\$|\$(?:\\[a-zA-Z]+|[a-zA-Z](?:[_^=<>+\-*/\\]|[^$\n]{0,30}\$))|\$[a-zA-Z0-9_]+\^[a-zA-Z0-9_{]+"
+)
+_LEAK_CODE_SNIPPET_PATTERN = re.compile(
+    r"ios_base::|cin\.tie\b|\bdef\s+solve\s*\(|\bdef\s+[a-zA-Z_]\w*\s*\([^)\n]*\)\s*:|\bimport\s+(?:sys|os|math|json|re|collections|itertools|functools|typing|numpy|pandas|bisect|heapq)\b|#include\s*<|\busing\s+namespace\s+std\b"
+)
+_LEAK_COT_OPENER_PATTERN = re.compile(
+    r"let['’]?s\s+break\s+down\s+the\s+thought\s+process\b|\bthe\s+problem\s+asks\s+(?:us\s+)?for\s+the\s+number\s+of\s+ways\b",
+    re.IGNORECASE,
+)
 
 # Precompiled ASR disfluency and phonetic spelling artifact replacements
 def _join_ship_compound(m: re.Match) -> str:
@@ -1789,6 +1804,21 @@ def is_hallucinated_or_leaked_text(text: str) -> bool:
         return True
     # 4. Token repetition loop (degenerative decoding artifact: e.g. 'G', 'G', 'G' or G, G, G, G)
     if _LEAK_TOKEN_REPETITION_PATTERN.search(s):
+        return True
+    # 5. Markdown code fences (e.g. ```Python, ```Cpp, ```json)
+    if _LEAK_CODE_FENCE_PATTERN.search(s):
+        return True
+    # 6. Markdown step-by-step proofs / structured CoT headers (e.g. * *Step 1:, 1. **Understand the Goal:**)
+    if _LEAK_MARKDOWN_STEP_PATTERN.search(s):
+        return True
+    # 7. LaTeX inline/display math expressions (e.g. $n=1$, $n^2), avoiding currency like $500
+    if _LEAK_LATEX_MATH_PATTERN.search(s):
+        return True
+    # 8. Programming language / competitive-coding tokens (e.g. ios_base::, cin.tie, def solve(), import sys)
+    if _LEAK_CODE_SNIPPET_PATTERN.search(s):
+        return True
+    # 9. LLM chain-of-thought reasoning openers
+    if _LEAK_COT_OPENER_PATTERN.search(s):
         return True
     return False
 
