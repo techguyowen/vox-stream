@@ -1,9 +1,9 @@
 {
-  "version": "1.3.2",
+  "version": "1.3.3",
   "major": 1,
   "minor": 3,
-  "patch": 2,
-  "release_date": "2026-12-07",
-  "codename": "Display Filler Polish, Overlay Interim Clamping & Dashboard Fixes",
-  "notes": "Stops dimming 'you know' as a filler word during live interim captions, bounds /overlay interim height and trims long interim tails to prevent top clipping, fixes narrow-tablet /display header wrapping (769px-1149px), hoists updateChurchModeLabels to fix a dashboard profile-load ReferenceError, and updates the dashboard footer version dynamically."
+  "patch": 3,
+  "release_date": "2026-12-10",
+  "codename": "Gemini Transcribe Live 1 Default",
+  "notes": "Switches the default Gemini Live real-time transcription model and canonical fallback to gemini-transcribe-live-1 while keeping gemini-3.5-transcribe-live available as a selectable option."
 }
