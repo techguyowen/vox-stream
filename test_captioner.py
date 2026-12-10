@@ -1334,7 +1334,7 @@ class TestConfigAndEngines(unittest.TestCase):
         cfg.general.engine = "gemini_live"
         eng_gemini = create_engine(cfg)
         self.assertIsInstance(eng_gemini, GeminiLiveEngine)
-        self.assertEqual(cfg.gemini_live.model, "gemini-3.5-transcribe-live")
+        self.assertEqual(cfg.gemini_live.model, "gemini-transcribe-live-1")
         self.assertTrue(cfg.gemini_live.smart_transcription)
         self.assertIn("OBS Studio", cfg.gemini_live.custom_vocabulary)
 
@@ -1469,7 +1469,7 @@ class TestConfigAndEngines(unittest.TestCase):
         payload = engine.build_setup_payload()
         self.assertIn("setup", payload)
         setup = payload["setup"]
-        self.assertEqual(setup["model"], "models/gemini-3.5-transcribe-live")
+        self.assertEqual(setup["model"], "models/gemini-transcribe-live-1")
         self.assertEqual(setup["generationConfig"]["responseModalities"], ["TEXT"])
 
         transcription = setup["inputAudioTranscription"]
@@ -1701,7 +1701,7 @@ class TestConfigAndEngines(unittest.TestCase):
         """Verify Interpreter Mode auto-activates live translate model and dual subtitle parsing."""
         cfg = AppConfig()
         cfg.gemini_live.api_key = "test-key"
-        cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+        cfg.gemini_live.model = "gemini-transcribe-live-1"
         cfg.translation.enabled = True
         cfg.translation.interpreter_mode = True
         cfg.translation.target_language = "es"
@@ -2127,7 +2127,7 @@ from obs_captioner.web.server import WebOverlayServer
 class TestGeminiTokenUsage(unittest.TestCase):
     """Token usage tracking, cost estimation, and reset for GeminiLiveEngine."""
 
-    def _make_engine(self, model="gemini-3.5-transcribe-live"):
+    def _make_engine(self, model="gemini-transcribe-live-1"):
         cfg = AppConfig()
         cfg.gemini_live.api_key = "dummy-test-key"
         cfg.gemini_live.model = model
@@ -2762,7 +2762,7 @@ class TestServerEndpoints(AioHTTPTestCase):
 
         # 2. Round-trip masked sentinel from GET - must NOT overwrite stored secrets
         resp2 = await self.client.request('POST', '/api/config', json={
-            'gemini_live': {'api_key': '•••', 'model': 'gemini-3.5-transcribe-live'},
+            'gemini_live': {'api_key': '•••', 'model': 'gemini-transcribe-live-1'},
             'bandwidth': {'api_key': '•••'},
             'twitch': {'oauth_token': '•••'}
         })
@@ -6212,14 +6212,14 @@ class TestGeminiLiveResilientStartup(unittest.IsolatedAsyncioTestCase):
         from obs_captioner.engines import gemini_live as gl_mod
         engine = self._make_engine()
         engine.config.gemini_live.model = "gemini-nonexistent-old-model"
-        engine.config.gemini_live.fallback_model = "gemini-3.5-transcribe-live"
+        engine.config.gemini_live.fallback_model = "gemini-transcribe-live-1"
 
         statuses = []
         mock_hs = AsyncMock(side_effect=["invalid_model", "ok"])
         with patch.object(engine, "_attempt_handshake", new=mock_hs):
             ok = await engine.initialize(status_callback=statuses.append)
         self.assertTrue(ok)
-        self.assertEqual(engine.config.gemini_live.model, "gemini-3.5-transcribe-live")
+        self.assertEqual(engine.config.gemini_live.model, "gemini-transcribe-live-1")
         self.assertTrue(any("invalid" in m.lower() or "falling back" in m.lower() for m in statuses))
 
     async def test_measure_ping_success_and_callback(self):
@@ -6300,10 +6300,10 @@ class TestGeminiModelsAndSanitization(unittest.TestCase):
 
         dep_live = check_model_deprecation("gemini-2.0-flash-live-001")
         self.assertIsNotNone(dep_live)
-        self.assertEqual(dep_live["recommended_replacement"], "gemini-3.5-transcribe-live")
+        self.assertEqual(dep_live["recommended_replacement"], "gemini-transcribe-live-1")
 
         fb_stt = get_fallback_model_id("gemini-custom-old")
-        self.assertEqual(fb_stt, "gemini-3.5-transcribe-live")
+        self.assertEqual(fb_stt, "gemini-transcribe-live-1")
 
         fb_trans = get_fallback_model_id("gemini-custom-translate-old")
         self.assertEqual(fb_trans, "gemini-3.5-live-translate-preview")
@@ -6344,7 +6344,7 @@ class TestEmergencyOfflineFallback(unittest.TestCase):
         self.assertTrue(gen.enable_auto_fallback)
 
         gl = GeminiLiveConfig()
-        self.assertEqual(gl.fallback_model, "gemini-3.5-transcribe-live")
+        self.assertEqual(gl.fallback_model, "gemini-transcribe-live-1")
 
         aud = AudioConfig()
         self.assertEqual(aud.device_settle_seconds, 4.0)
@@ -9433,7 +9433,7 @@ class TestV120AuditRemediationAndFeatures(AioHTTPTestCase):
         """Interpreter Mode must activate without OBS dual subtitles enabled."""
         cfg = AppConfig()
         cfg.gemini_live.api_key = "test-key"
-        cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+        cfg.gemini_live.model = "gemini-transcribe-live-1"
         cfg.translation.enabled = False
         cfg.translation.interpreter_mode = True
         cfg.translation.target_language = "es"
@@ -9469,7 +9469,7 @@ class TestInterpreterModeNoPollution(unittest.IsolatedAsyncioTestCase):
 
         cfg = AppConfig()
         cfg.gemini_live.api_key = "test-key"
-        cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+        cfg.gemini_live.model = "gemini-transcribe-live-1"
         cfg.gemini_live.language_codes = ["en-US"]
         cfg.translation.enabled = False
         cfg.translation.interpreter_mode = True
@@ -9484,7 +9484,7 @@ class TestInterpreterModeNoPollution(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(setup_default["model"], "models/gemini-3.5-live-translate-preview")
 
         setup_forced = engine.build_setup_payload(force_transcribe=True)["setup"]
-        self.assertEqual(setup_forced["model"], "models/gemini-3.5-transcribe-live")
+        self.assertEqual(setup_forced["model"], "models/gemini-transcribe-live-1")
         self.assertEqual(setup_forced["generationConfig"]["responseModalities"], ["TEXT"])
         self.assertIn("languageCodes", setup_forced["inputAudioTranscription"])
         self.assertEqual(setup_forced["inputAudioTranscription"]["languageCodes"], ["en-US"])

@@ -66,8 +66,8 @@ class GoogleSTTConfig:
 @dataclass
 class GeminiLiveConfig:
     api_key: str = ""
-    model: str = "gemini-3.5-transcribe-live"
-    fallback_model: str = "gemini-3.5-transcribe-live"
+    model: str = "gemini-transcribe-live-1"
+    fallback_model: str = "gemini-transcribe-live-1"
     mode: str = "SMART"  # "SMART" (disfluency removal, formatting, grammar) or "VERBATIM"
     custom_vocabulary: List[str] = field(default_factory=lambda: ["OBS Studio", "Twitch", "Discord", "YouTube", "Jesus Christ"])
     language_codes: List[str] = field(default_factory=list)  # [] for auto-detect, or e.g. ["en-US"]

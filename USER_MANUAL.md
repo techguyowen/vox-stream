@@ -88,14 +88,14 @@ VoxStream operates a unified local web server (port `8765` by default) that driv
 
 VoxStream features **10 multi-tier speech engines** that can be hot-swapped on the fly without restarting the application. You can switch engines at any time from the **🎙️ Audio & Engine** tab in the Dashboard.
 
-> **Flagship Sunday Production Engine — Gemini 3.5 Transcribe Live (`gemini-3.5-transcribe-live`):**  
-> **Gemini 3.5 Transcribe Live** is the most heavily engineered and battle-tested engine in VoxStream for live church production. It features **seamless 12-minute hot-handoff WebSocket rotation** (pre-warming replacement sockets before session limits), **session-cumulative replay protection**, and **church lexicon & scripture awareness** at roughly **~\$0.35–\$0.55/hr** typical cost. **Vosk** (`vosk`) is configured as the zero-key offline fallback default in `config.py`.
+> **Flagship Sunday Production Engine — Gemini Transcribe Live 1 (`gemini-transcribe-live-1`):**  
+> **Gemini Transcribe Live 1** is the most heavily engineered and battle-tested engine in VoxStream for live church production. It features **seamless 12-minute hot-handoff WebSocket rotation** (pre-warming replacement sockets before session limits), **session-cumulative replay protection**, and **church lexicon & scripture awareness** at roughly **~\$0.35–\$0.55/hr** typical cost. **Vosk** (`vosk`) is configured as the zero-key offline fallback default in `config.py`.
 
 ### Engine Comparison Matrix
 
 | Engine | Accuracy | Latency | Offline / Private | Ideal Use Case |
 | :--- | :---: | :---: | :---: | :--- |
-| **Gemini 3.5 Transcribe Live** | **98.4%** | ~180–300ms | Cloud AI | **Flagship Sunday Production Engine**. 12-min hot-handoff rotation, replay protection, church lexicon & scripture awareness, disfluency cleanup (~\$0.35–\$0.55/hr). |
+| **Gemini Transcribe Live 1** | **98.4%** | ~180–300ms | Cloud AI | **Flagship Sunday Production Engine**. 12-min hot-handoff rotation, replay protection, church lexicon & scripture awareness, disfluency cleanup (~\$0.35–\$0.55/hr). |
 | **Local Faster-Whisper** | **91.7%** | ~400–600ms | 100% Offline | **#1 Offline Champion**. Recognizes biblical names (*Melchizedek, Nebuchadnezzar*) with smart punctuation and zero word flapping. |
 | **Local Vosk / Kaldi** *(Default Fallback)* | **88.0%** | **~20–40ms** | 100% Offline | **Offline Fallback Default & Lowest Latency**. Syllable-by-syllable instant captions on any CPU (`< 3%` CPU usage). |
 | **Sherpa-ONNX** | **89.0%** | ~80–140ms | 100% Offline | Fast streaming ONNX transducer for responsive low-resource CPU captioning. |
@@ -109,7 +109,7 @@ VoxStream features **10 multi-tier speech engines** that can be hot-swapped on t
 ### How to Switch Engines
 1. In the Dashboard, open the **🎙️ Audio & Engine** tab.
 2. Select your desired engine from the **Speech-to-Text Engine** dropdown.
-3. If using **Gemini 3.5 Transcribe Live**, paste your Google AI Studio key in the Dashboard UI or set the `GEMINI_API_KEY` OS environment variable before launching *(note: `.env` files are not auto-loaded)*. For Bandwidth Labs, enter your key in its settings field or set `BANDWIDTH_API_KEY`.
+3. If using **Gemini Transcribe Live 1**, paste your Google AI Studio key in the Dashboard UI or set the `GEMINI_API_KEY` OS environment variable before launching *(note: `.env` files are not auto-loaded)*. For Bandwidth Labs, enter your key in its settings field or set `BANDWIDTH_API_KEY`.
 4. Click **Save Audio & Engine Settings**.
 5. The audio pipeline immediately transitions to the new model in the background without dropping WebSocket connections.
 

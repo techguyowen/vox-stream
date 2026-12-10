@@ -3610,7 +3610,7 @@ class WebOverlayServer:
         api_key = self.config.gemini_live.api_key or os.environ.get("GEMINI_API_KEY", "")
         data = await scan_gemini_models(api_key=api_key, force_refresh=False)
 
-        current_live_model = self.config.gemini_live.model or "gemini-3.5-transcribe-live"
+        current_live_model = self.config.gemini_live.model or "gemini-transcribe-live-1"
         current_dep = check_model_deprecation(current_live_model)
 
         response_data = dict(data)
@@ -3632,7 +3632,7 @@ class WebOverlayServer:
         api_key = req_data.get("api_key") or self.config.gemini_live.api_key or os.environ.get("GEMINI_API_KEY", "")
         data = await scan_gemini_models(api_key=api_key, force_refresh=True)
 
-        current_live_model = self.config.gemini_live.model or "gemini-3.5-transcribe-live"
+        current_live_model = self.config.gemini_live.model or "gemini-transcribe-live-1"
         current_dep = check_model_deprecation(current_live_model)
 
         response_data = dict(data)

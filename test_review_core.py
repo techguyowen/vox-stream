@@ -803,7 +803,7 @@ class TestMainFailoverAndConfigReload(unittest.IsolatedAsyncioTestCase):
         cfg = AppConfig()
         cfg.general.engine = "gemini_live"
         cfg.gemini_live.api_key = "k1"
-        cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+        cfg.gemini_live.model = "gemini-transcribe-live-1"
 
         kwargs = dict(
             active_engine_type="gemini_live",
@@ -812,7 +812,7 @@ class TestMainFailoverAndConfigReload(unittest.IsolatedAsyncioTestCase):
             active_whisper_model=cfg.local_whisper.model_size,
             active_moonshine_model=cfg.moonshine.model_name,
             active_gemini_key="k1",
-            active_gemini_model="gemini-3.5-transcribe-live",
+            active_gemini_model="gemini-transcribe-live-1",
             active_bandwidth_key=cfg.bandwidth.api_key,
             active_sherpa_model=cfg.sherpa.model_name,
             active_sherpa_path=cfg.sherpa.model_path,
@@ -838,7 +838,7 @@ class TestMainFailoverAndConfigReload(unittest.IsolatedAsyncioTestCase):
         unrelated_cfg = AppConfig()
         unrelated_cfg.general.engine = "gemini_live"
         unrelated_cfg.gemini_live.api_key = "k1"
-        unrelated_cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+        unrelated_cfg.gemini_live.model = "gemini-transcribe-live-1"
         unrelated_cfg.overlay.font_size = 56
         self.assertFalse(_should_reload_engine(unrelated_cfg, **kwargs))
 
@@ -850,7 +850,7 @@ class TestMainFailoverAndConfigReload(unittest.IsolatedAsyncioTestCase):
         key_cfg = AppConfig()
         key_cfg.general.engine = "gemini_live"
         key_cfg.gemini_live.api_key = "new-key"
-        key_cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+        key_cfg.gemini_live.model = "gemini-transcribe-live-1"
         self.assertTrue(_should_reload_engine(key_cfg, **kwargs))
 
     async def test_on_config_updated_schedules_async_audio_and_keeps_fallback(self):
@@ -1187,7 +1187,7 @@ class TestMainFailoverAndConfigReload(unittest.IsolatedAsyncioTestCase):
         cfg = AppConfig()
         cfg.general.engine = "gemini_live"
         cfg.gemini_live.api_key = "k1"
-        cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+        cfg.gemini_live.model = "gemini-transcribe-live-1"
 
         kwargs = dict(
             active_engine_type="gemini_live",
@@ -1196,7 +1196,7 @@ class TestMainFailoverAndConfigReload(unittest.IsolatedAsyncioTestCase):
             active_whisper_model=cfg.local_whisper.model_size,
             active_moonshine_model=cfg.moonshine.model_name,
             active_gemini_key="k1",
-            active_gemini_model="gemini-3.5-transcribe-live",
+            active_gemini_model="gemini-transcribe-live-1",
             active_bandwidth_key=cfg.bandwidth.api_key,
             active_sherpa_model=cfg.sherpa.model_name,
             active_sherpa_path=cfg.sherpa.model_path,
@@ -1220,7 +1220,7 @@ class TestMainFailoverAndConfigReload(unittest.IsolatedAsyncioTestCase):
         unrelated_cfg = AppConfig()
         unrelated_cfg.general.engine = "gemini_live"
         unrelated_cfg.gemini_live.api_key = "k1"
-        unrelated_cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+        unrelated_cfg.gemini_live.model = "gemini-transcribe-live-1"
         unrelated_cfg.overlay.font_size = 72
         self.assertTrue(_should_reload_engine(unrelated_cfg, **kwargs))
 

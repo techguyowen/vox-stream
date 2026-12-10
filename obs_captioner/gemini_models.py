@@ -43,10 +43,10 @@ KNOWN_GEMINI_DEPRECATIONS: Dict[str, Dict[str, Any]] = {
     },
     "gemini-2.0-flash-live-001": {
         "shutdown_date": "December 9, 2025",
-        "recommended_replacement": "gemini-3.5-transcribe-live",
+        "recommended_replacement": "gemini-transcribe-live-1",
         "status": "shutdown",
         "category": "transcribe_live",
-        "notice": "Shutdown December 9, 2025. Replacement: gemini-3.5-transcribe-live.",
+        "notice": "Shutdown December 9, 2025. Replacement: gemini-transcribe-live-1.",
     },
     "gemini-live-2.5-flash-preview": {
         "shutdown_date": "December 9, 2025",
@@ -72,18 +72,26 @@ KNOWN_GEMINI_DEPRECATIONS: Dict[str, Dict[str, Any]] = {
 }
 
 # Canonical fallback model when an unresolvable or sunset model ID fails
-CANONICAL_TRANSCRIBE_FALLBACK = "gemini-3.5-transcribe-live"
+CANONICAL_TRANSCRIBE_FALLBACK = "gemini-transcribe-live-1"
 CANONICAL_TRANSLATE_FALLBACK = "gemini-3.5-live-translate-preview"
 CANONICAL_GENERAL_FALLBACK = "gemini-3.8-flash"
 
 # Default built-in catalog for speech-to-text / live transcription
 DEFAULT_TRANSCRIBE_MODELS: List[Dict[str, Any]] = [
     {
+        "id": "gemini-transcribe-live-1",
+        "name": "Gemini Transcribe Live 1 (Recommended • Realtime STT)",
+        "description": "Dedicated real-time streaming speech-to-text over bidirectional WebSockets with custom vocabulary biasing and SMART formatting.",
+        "is_live": True,
+        "is_default": True,
+        "is_deprecated": False,
+    },
+    {
         "id": "gemini-3.5-transcribe-live",
         "name": "Gemini 3.5 Transcribe Live (Official Realtime STT)",
         "description": "Low-latency streaming speech-to-text over bidirectional WebSockets with custom vocabulary biasing and disfluency cleanup.",
         "is_live": True,
-        "is_default": True,
+        "is_default": False,
         "is_deprecated": False,
     },
     {

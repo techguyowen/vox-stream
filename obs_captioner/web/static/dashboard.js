@@ -3783,7 +3783,7 @@ document.getElementById("btn-save-audio").addEventListener("click", async () => 
                 return val;
             })(),
             model: document.getElementById("gemini_model").value,
-            fallback_model: (document.getElementById("gemini_fallback_model") ? document.getElementById("gemini_fallback_model").value : "") || "gemini-3.5-transcribe-live",
+            fallback_model: (document.getElementById("gemini_fallback_model") ? document.getElementById("gemini_fallback_model").value : "") || "gemini-transcribe-live-1",
             mode: document.getElementById("gemini_mode") ? document.getElementById("gemini_mode").value : (document.getElementById("gemini_smart_transcription")?.checked ? "SMART" : "VERBATIM"),
             custom_vocabulary: document.getElementById("gemini_custom_vocab").value.split(",").map(s => s.trim()).filter(Boolean),
             language_codes: document.getElementById("gemini_languages") ? document.getElementById("gemini_languages").value.split(",").map(s => s.trim()).filter(Boolean) : [],
@@ -6847,7 +6847,7 @@ async function fetchGeminiModels(forceScan = false) {
 
         const modelSelect = document.getElementById("gemini_model");
         const fallbackSelect = document.getElementById("gemini_fallback_model");
-        const currentSelected = (modelSelect ? modelSelect.value : "") || (currentConfig?.gemini_live?.model) || "gemini-3.5-transcribe-live";
+        const currentSelected = (modelSelect ? modelSelect.value : "") || (currentConfig?.gemini_live?.model) || "gemini-transcribe-live-1";
 
         if (modelSelect) {
             modelSelect.innerHTML = "";
@@ -6900,7 +6900,7 @@ async function fetchGeminiModels(forceScan = false) {
 
         // Also populate fallback dropdown
         if (fallbackSelect) {
-            const currentFb = fallbackSelect.value || currentConfig?.gemini_live?.fallback_model || "gemini-3.5-transcribe-live";
+            const currentFb = fallbackSelect.value || currentConfig?.gemini_live?.fallback_model || "gemini-transcribe-live-1";
             fallbackSelect.innerHTML = "";
             (data.transcribe_models || []).concat(data.translate_models || []).forEach(m => {
                 if (!m.is_deprecated) {

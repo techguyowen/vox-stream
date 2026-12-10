@@ -2154,7 +2154,8 @@
                                 </div>
                                 <select id="gemini_model" class="form-control">
                                     <optgroup label="🎙️ Dedicated Real-Time Transcription Models (Live WebSocket)">
-                                        <option value="gemini-3.5-transcribe-live" selected>gemini-3.5-transcribe-live (Recommended • ~$0.54/hr)</option>
+                                        <option value="gemini-transcribe-live-1" selected>gemini-transcribe-live-1 (Recommended • ~$0.54/hr)</option>
+                                        <option value="gemini-3.5-transcribe-live">gemini-3.5-transcribe-live (Official Realtime STT • ~$0.54/hr)</option>
                                         <option value="gemini-3.5-transcribe-live-preview">gemini-3.5-transcribe-live-preview (Enterprise Live Preview • ~$0.54/hr)</option>
                                         <option value="gemini-3.5-transcribe">gemini-3.5-transcribe (Batch Audio API • ~$0.54/hr)</option>
                                         <option value="gemini-3.1-flash-live-preview">gemini-3.1-flash-live-preview (Next-Gen Realtime Voice • ~$0.09/hr)</option>
@@ -2173,7 +2174,8 @@
                             <div class="form-group" style="flex: 1;">
                                 <label for="gemini_fallback_model" title="Model to automatically fall back to if your primary model string fails, sunsets, or 404s">🛡️ Model ID Fallback</label>
                                 <select id="gemini_fallback_model" class="form-control">
-                                    <option value="gemini-3.5-transcribe-live" selected>gemini-3.5-transcribe-live (Canonical STT)</option>
+                                    <option value="gemini-transcribe-live-1" selected>gemini-transcribe-live-1 (Canonical STT)</option>
+                                    <option value="gemini-3.5-transcribe-live">gemini-3.5-transcribe-live (Legacy Live STT)</option>
                                     <option value="gemini-3.5-live-translate-preview">gemini-3.5-live-translate-preview (Canonical Translate)</option>
                                 </select>
                                 <small class="text-muted" style="font-size: 11px; display: block; margin-top: 4px;">Auto-fails over here if Google sun-sets or rejects custom model IDs.</small>
@@ -3157,7 +3159,7 @@
         </div>
 
         <footer style="text-align: center; padding: 14px 20px 18px; font-size: 11px; color: var(--text-muted); opacity: 0.55;">
-            VoxStream <span id="footerAppVersion">v1.3.2</span> &middot; <a href="https://github.com/techguyowen/vox-stream" target="_blank" rel="noopener noreferrer" style="color: inherit; text-decoration: none; border-bottom: 1px dotted rgba(148, 163, 184, 0.35);">GitHub</a>
+            VoxStream <span id="footerAppVersion">v1.3.3</span> &middot; <a href="https://github.com/techguyowen/vox-stream" target="_blank" rel="noopener noreferrer" style="color: inherit; text-decoration: none; border-bottom: 1px dotted rgba(148, 163, 184, 0.35);">GitHub</a>
         </footer>
     </div>
 

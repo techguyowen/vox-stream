@@ -78,7 +78,7 @@
   },
   "gemini_live": {
     "api_key": "",
-    "model": "gemini-3.5-transcribe-live",
+    "model": "gemini-transcribe-live-1",
     "custom_vocabulary": [
       "OBS Studio",
       "Twitch",

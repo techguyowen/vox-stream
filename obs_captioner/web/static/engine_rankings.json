@@ -279,7 +279,7 @@
     {
       "engine_id": "gemini_live",
       "engine_name": "Gemini 3.5 Transcribe Live",
-      "model_spec": "gemini-3.5-transcribe-live",
+      "model_spec": "gemini-transcribe-live-1",
       "type": "Multimodal Neural Streaming API",
       "privacy": "Cloud API (Requires GEMINI_API_KEY)",
       "overall_accuracy_pct": 98.4,

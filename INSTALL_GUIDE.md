@@ -15,7 +15,7 @@ This step-by-step guide walks you through setting up the **VoxStream Real-Time L
 3. [Step 2: Choosing Your Speech Engine](#step-2-choosing-your-speech-engine)
    - [Option A: Vosk (Kaldi) (Ultra-Fast CPU Streaming)](#option-a-vosk-kaldi-ultra-fast-cpu-streaming-lowest-latency)
    - [Option B: Local Moonshine (Fast Offline AI — Mac GPU / MPS)](#option-b-local-moonshine-fast-offline-ai--mac-gpu--mps)
-   - [Option C: Google Gemini 3.5 Transcribe Live](#option-c-google-gemini-35-transcribe-live)
+   - [Option C: Google Gemini Transcribe Live 1](#option-c-google-gemini-transcribe-live-1)
    - [Option D: Local Faster-Whisper (NVIDIA GPU)](#option-d-local-faster-whisper-nvidia-gpu)
    - [Option E: Google Speech Recognition (100% Free / Zero-Setup)](#option-e-google-speech-recognition-100-free--zero-setup)
    - [Option F: Bandwidth Labs Live STT (Streaming Cloud)](#option-f-bandwidth-labs-live-stt-streaming-cloud)
@@ -154,15 +154,15 @@ You can select and configure your engine directly in the **Web Control Dashboard
 
 ---
 
-### Option C: Google Gemini 3.5 Transcribe Live
+### Option C: Google Gemini Transcribe Live 1
 
-> **Heavily Engineered Flagship Production Engine:** Significant engineering work has gone into **Gemini 3.5 Transcribe Live (`gemini-3.5-transcribe-live`)** to make it rock-solid for live church services. It features **12-minute seamless WebSocket rotation** (pre-warming replacement connections before session ceilings so sermons never miss a word), **session-cumulative deduplication / replay protection**, and **church & scripture tuning** (custom vocabulary biasing and proper biblical capitalization) at roughly **~\$0.35–\$0.55/hr**.
+> **Heavily Engineered Flagship Production Engine:** Significant engineering work has gone into **Gemini Transcribe Live 1 (`gemini-transcribe-live-1`)** to make it rock-solid for live church services. It features **12-minute seamless WebSocket rotation** (pre-warming replacement connections before session ceilings so sermons never miss a word), **session-cumulative deduplication / replay protection**, and **church & scripture tuning** (custom vocabulary biasing and proper biblical capitalization) at roughly **~\$0.35–\$0.55/hr**.
 
 * **Best for**: State-of-the-art conversational intelligence, custom vocabulary recognition, and automatic removal of filler words (*"ums"* and *"ahs"*).
 * **Setup**:
   1. Get an API key at **[Google AI Studio (aistudio.google.com)](https://aistudio.google.com/)**.
   2. Supply your `AIzaSy...` key in one of two ways:
-     * **Web Dashboard**: Paste it under **Audio & Engine → Gemini 3.5 Transcribe Live Settings** and click **Save Audio & Engine**.
+     * **Web Dashboard**: Paste it under **Audio & Engine → Gemini Transcribe Live 1 Settings** and click **Save Audio & Engine**.
      * **OS Environment Variable**: Set `GEMINI_API_KEY` in your shell/system environment before launching VoxStream *(note: `.env` files are **not** auto-loaded)*.
 
 ---

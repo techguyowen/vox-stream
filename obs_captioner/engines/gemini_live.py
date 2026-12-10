@@ -1154,7 +1154,7 @@ class GeminiLiveEngine(BaseSTTEngine):
         When force_transcribe is True, skip the live-translate branch and always
         build the standard transcribe-live payload, even in interpreter mode.
         """
-        model = (self.config.gemini_live.model or "gemini-3.5-transcribe-live").strip()
+        model = (self.config.gemini_live.model or "gemini-transcribe-live-1").strip()
         if not model.startswith("models/"):
             model = f"models/{model}"
 
@@ -1814,7 +1814,7 @@ class GeminiLiveEngine(BaseSTTEngine):
     def get_session_stats(self) -> Dict[str, Any]:
         """Return live session duration, rotation telemetry, and token usage/cost estimate."""
         uptime = (time.monotonic() - self.session_start_monotonic) if self.session_start_monotonic > 0 else 0.0
-        model_name = (self.config.gemini_live.model or "gemini-3.5-transcribe-live").strip()
+        model_name = (self.config.gemini_live.model or "gemini-transcribe-live-1").strip()
         is_translate = (
             "translate" in model_name.lower()
             or bool(
@@ -2215,7 +2215,7 @@ class GeminiLiveEngine(BaseSTTEngine):
             if status_callback:
                 status_callback("🔄 Network/DNS initializing, checking connection...")
 
-        model = self.config.gemini_live.model or "gemini-3.5-transcribe-live"
+        model = self.config.gemini_live.model or "gemini-transcribe-live-1"
         if status_callback:
             status_callback(f"Connecting to Gemini Live ({model})...")
 
@@ -2578,7 +2578,7 @@ class GeminiLiveEngine(BaseSTTEngine):
         self.is_running = True
         self._go_away_received = False
         self._on_transcript = on_transcript
-        model = self.config.gemini_live.model or "gemini-3.5-transcribe-live"
+        model = self.config.gemini_live.model or "gemini-transcribe-live-1"
         sample_rate = self.config.audio.sample_rate or 16000
         enable_hybrid_vad = getattr(self.config.gemini_live, "enable_hybrid_vad", True)
         reconnect_delay = STREAM_RECONNECT_INITIAL_DELAY

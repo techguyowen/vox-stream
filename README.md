@@ -57,7 +57,7 @@ It combines **10 hot-switchable speech recognition engines** (offline & cloud), 
 
 | Capability | Details |
 | :--- | :--- |
-| **Speech Engines (10)** | Local Faster-Whisper, Gemini 3.5 Transcribe Live, Vosk, Sherpa-ONNX, NVIDIA Parakeet, SenseVoice, Moonshine, Google Cloud STT, Bandwidth Labs, Google Web Speech |
+| **Speech Engines (10)** | Local Faster-Whisper, Gemini Transcribe Live 1, Vosk, Sherpa-ONNX, NVIDIA Parakeet, SenseVoice, Moonshine, Google Cloud STT, Bandwidth Labs, Google Web Speech |
 | **Automatic Offline Failover** | Instant failover to local offline STT (Vosk/Whisper) if venue internet drops, with automatic background recovery when cloud connectivity returns |
 | **Multi-User Audience Display** | Supports **200+ simultaneous phones/tablets** on local Wi-Fi (`/display`) with `< 1 ms` English fast-path fan-out and delta transcript catch-up on reconnect |
 | **Multi-Language & Interpreter** | 20 simultaneous text translation languages in `/display` UI (`200` via offline NLLB-200, plus Google Translate & Gemini) + optional Gemini Live bidirectional **In-Ear Audio Interpreter** |
@@ -75,7 +75,7 @@ It combines **10 hot-switchable speech recognition engines** (offline & cloud), 
 * **OS**: Windows 10/11 (x64), macOS 12+ (Apple Silicon & Intel), or Linux.
 * **Python**: `Python 3.10+` (`3.10–3.12` recommended; optional Local Moonshine requires `< 3.13` via `requirements-moonshine.txt`).
 * **Windows**: Zero manual prerequisites—`setup_windows.bat` automatically installs Python 3.11, Git, and the Visual C++ Runtime if missing.
-* **API Keys (Optional — Cloud Engines)**: For **Gemini 3.5 Transcribe Live**, set your Google AI Studio key in the Dashboard UI (**Audio & Engine**) or via the `GEMINI_API_KEY` OS environment variable (note: `.env` files are not auto-loaded).
+* **API Keys (Optional — Cloud Engines)**: For **Gemini Transcribe Live 1**, set your Google AI Studio key in the Dashboard UI (**Audio & Engine**) or via the `GEMINI_API_KEY` OS environment variable (note: `.env` files are not auto-loaded).
 
 ### Windows (1-Click Turnkey Installer)
 
@@ -164,14 +164,14 @@ Once VoxStream is running, open any of the following interfaces on the host PC o
 
 ### 1. Multi-Tier Speech Recognition Engines
 
-> **Flagship Live Production Engine — Gemini 3.5 Transcribe Live (`gemini-3.5-transcribe-live`):**  
-> **Gemini 3.5 Transcribe Live** is the most heavily engineered and battle-tested engine in VoxStream, purpose-built for live church services. It delivers real-time WebSocket streaming, **seamless 12-minute hot-handoff WebSocket rotation** (pre-warming a replacement socket before session limits so sermons never drop a word), **session-cumulative replay protection**, **church lexicon & scripture awareness** (custom vocabulary biasing and proper biblical capitalization), and **~\$0.35–\$0.55/hr** typical operating cost. Supply your key in the Dashboard UI (**Audio & Engine**) or via the `GEMINI_API_KEY` OS environment variable (note: `.env` files are not auto-loaded).
+> **Flagship Live Production Engine — Gemini Transcribe Live 1 (`gemini-transcribe-live-1`):**  
+> **Gemini Transcribe Live 1** is the most heavily engineered and battle-tested engine in VoxStream, purpose-built for live church services. It delivers real-time WebSocket streaming, **seamless 12-minute hot-handoff WebSocket rotation** (pre-warming a replacement socket before session limits so sermons never drop a word), **session-cumulative replay protection**, **church lexicon & scripture awareness** (custom vocabulary biasing and proper biblical capitalization), and **~\$0.35–\$0.55/hr** typical operating cost. Supply your key in the Dashboard UI (**Audio & Engine**) or via the `GEMINI_API_KEY` OS environment variable (note: `.env` files are not auto-loaded).
 
 Switch engines live from the dashboard without restarting OBS or dropping connected viewers:
 
 | Engine | Mode | Latency | Best For |
 | :--- | :--- | :--- | :--- |
-| **Gemini 3.5 Transcribe Live** | Cloud WebSocket | `~180 ms` | **Flagship Sunday Engine (`98.4%`)**: 12-min hot-handoff rotation, replay protection, disfluency cleanup, church lexicon & scripture awareness (~\$0.35–\$0.55/hr) |
+| **Gemini Transcribe Live 1** | Cloud WebSocket | `~180 ms` | **Flagship Sunday Engine (`98.4%`)**: 12-min hot-handoff rotation, replay protection, disfluency cleanup, church lexicon & scripture awareness (~\$0.35–\$0.55/hr) |
 | **Local Faster-Whisper** | 100% Offline (CUDA / CPU) | `~450 ms` | **#1 Offline Champion (`91.7%`)**—recognizes complex biblical names (*Melchizedek, Nebuchadnezzar*) with zero cloud keys |
 | **Local Vosk / Kaldi** | 100% Offline (CPU) | `~30 ms` | Instant syllable-by-syllable confidence monitor feedback & ultra-lightweight emergency fallback |
 | **Sherpa-ONNX / Parakeet / SenseVoice** | 100% Offline (ONNX) | `~80–150 ms` | Fast streaming transducer models with acoustic event detection (applause/music) |
