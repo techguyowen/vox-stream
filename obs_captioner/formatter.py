@@ -21,7 +21,7 @@ _LEAK_CODE_SNIPPET_PATTERN = re.compile(
     r"ios_base::|cin\.tie\b|\bdef\s+solve\s*\(|\bdef\s+[a-zA-Z_]\w*\s*\([^)\n]*\)\s*:|\bimport\s+(?:sys|os|math|json|re|collections|itertools|functools|typing|numpy|pandas|bisect|heapq)\b|#include\s*<|\busing\s+namespace\s+std\b"
 )
 _LEAK_COT_OPENER_PATTERN = re.compile(
-    r"let['’]?s\s+break\s+down\s+the\s+thought\s+process\b|\bthe\s+problem\s+asks\s+(?:us\s+)?for\s+the\s+number\s+of\s+ways\b",
+    r"let['’]?s\s+break\s+down\s+the\s+thought\s+process\b|\bthe\s+problem\s+asks\s+(?:us\s+)?for\s+the\s+number\s+of\s+ways\b|(?:^|\n)\s*\*\s+the\s+user\s+(?:wants|is\s+asking|asked|needs|prefers)\b|\bthe\s+user\s+(?:wants\s+to\s+know|is\s+asking\s+for)\b",
     re.IGNORECASE,
 )
 
