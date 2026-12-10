@@ -1333,13 +1333,17 @@ class GeminiLiveEngine(BaseSTTEngine):
             part_texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
             full_part_text = "".join(part_texts).strip()
             if full_part_text:
-                is_done = bool(server_content.get("turnComplete") or server_content.get("generationComplete"))
-                if events and not is_done and _is_duplicate_of_events(full_part_text, events):
-                    logger.debug("Suppressed modelTurn interim restating a final in the same message.")
-                elif not is_hallucinated_or_leaked_text(full_part_text):
-                    events.append(ParsedTranscriptTuple(full_part_text, is_done, None))
+                model_name = (getattr(self.config.gemini_live, "model", "") or "").lower()
+                if "transcribe" in model_name:
+                    logger.debug(f"Suppressed modelTurn text on transcription model ({model_name}): {full_part_text}")
                 else:
-                    logger.debug(f"Suppressed hallucinated modelTurn from Gemini Live: {full_part_text}")
+                    is_done = bool(server_content.get("turnComplete") or server_content.get("generationComplete"))
+                    if events and not is_done and _is_duplicate_of_events(full_part_text, events):
+                        logger.debug("Suppressed modelTurn interim restating a final in the same message.")
+                    elif not is_hallucinated_or_leaked_text(full_part_text):
+                        events.append(ParsedTranscriptTuple(full_part_text, is_done, None))
+                    else:
+                        logger.debug(f"Suppressed hallucinated modelTurn from Gemini Live: {full_part_text}")
 
         is_turn_done = bool(
             server_content.get("turnComplete")
