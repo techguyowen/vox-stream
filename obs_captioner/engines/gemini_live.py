@@ -1590,6 +1590,55 @@ class GeminiLiveEngine(BaseSTTEngine):
                     break
         return remaining
 
+    def _strip_recent_sentence_echo(self, text: str) -> str:
+        """Strip single-word boundary echoes and >=5-word repeated prefixes from recent finalized sentences."""
+        raw = (text or "").strip()
+        if not raw or not self._session_finalized_sentence_tokens:
+            return raw
+
+        matches = [m for m in re.finditer(r"\S+", raw) if _norm_word(m.group(0))]
+        tokens = [_norm_word(m.group(0)) for m in matches]
+        if not tokens:
+            return raw
+
+        last_sent_tokens = self._session_finalized_sentence_tokens[-1]
+        if last_sent_tokens:
+            first_word = matches[0].group(0)
+            if (
+                tokens[0] == last_sent_tokens[-1]
+                and (len(tokens) == 1 or first_word.rstrip("\"'”’)]").endswith((".", "!", "?")))
+            ):
+                raw = raw[matches[0].end():].lstrip(" \t\r\n.,;:-—")
+                if not raw:
+                    return ""
+                matches = [m for m in re.finditer(r"\S+", raw) if _norm_word(m.group(0))]
+                tokens = [_norm_word(m.group(0)) for m in matches]
+                if not tokens:
+                    return raw
+
+        best_cut_tokens = 0
+        for prev_tokens in self._session_finalized_sentence_tokens[-10:]:
+            if len(prev_tokens) < 5 or len(tokens) < 5:
+                continue
+            k = 0
+            limit = min(len(prev_tokens), len(tokens))
+            while k < limit and tokens[k] == prev_tokens[k]:
+                k += 1
+            if k >= 5 and k > best_cut_tokens:
+                best_cut_tokens = k
+
+        if best_cut_tokens > 0:
+            if best_cut_tokens >= len(tokens):
+                return ""
+            remainder = raw[matches[best_cut_tokens - 1].end():].lstrip(" \t\r\n.,;:!?\"')\\]—-")
+            if not remainder:
+                return ""
+            if remainder[0].islower():
+                remainder = remainder[0].upper() + remainder[1:]
+            return remainder
+
+        return raw
+
     def _strip_disconnect_replay_prefix(self, text: str, now_m: float) -> str:
         """Strip any turn prefix finalized right before an unexpected disconnect if replayed within 5s."""
         if not self._last_disconnect_finalized_text:
@@ -1737,6 +1786,8 @@ class GeminiLiveEngine(BaseSTTEngine):
             self._reset_turn_state()
             self._last_disconnect_finalized_text = ""
             self._last_disconnect_mono = 0.0
+            if remaining_text:
+                remaining_text = self._strip_recent_sentence_echo(remaining_text)
             if not remaining_text:
                 return out
 
