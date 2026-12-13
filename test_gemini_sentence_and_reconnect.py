@@ -623,7 +623,7 @@ def test_subordinate_clauses_not_chopped_mid_sentence():
 
 
 def test_context_window_compression_in_setup_payload():
-    """Verify contextWindowCompression with slidingWindow is present in setup payload for both modes."""
+    """Verify contextWindowCompression with bounded tokens in transcribe mode and slidingWindow in interpreter mode."""
     # 1. Standard transcribe mode
     cfg = AppConfig()
     cfg.gemini_live.api_key = "test-live-key"
@@ -631,7 +631,12 @@ def test_context_window_compression_in_setup_payload():
     payload = engine.build_setup_payload()
     assert "setup" in payload
     assert "contextWindowCompression" in payload["setup"]
-    assert payload["setup"]["contextWindowCompression"] == {"slidingWindow": {}}
+    assert payload["setup"]["contextWindowCompression"] == {
+        "triggerTokens": 12000,
+        "slidingWindow": {
+            "targetTokens": 6000,
+        },
+    }
 
     # 2. Live translate / interpreter mode
     cfg_interp = AppConfig()
@@ -1813,6 +1818,301 @@ def test_v1_2_19_proclaim_exempt_keywords_and_bible_chapter():
         assert d_ctx["last_scripture"]["citation"] == "Romans 8:28"
 
     asyncio.run(_test_api())
+
+
+@pytest.mark.asyncio
+async def test_proactive_rotation_uses_fresh_session_without_chaining_resumption():
+    """Proactive hot-handoff rotations must start fresh (sessionResumption: {}) and clear stale handle."""
+    from obs_captioner.engines import gemini_live as gl
+
+    cfg = AppConfig()
+    cfg.gemini_live.api_key = "test-live-key"
+    cfg.gemini_live.enable_hybrid_vad = True
+    cfg.audio.suppress_music = False
+    engine = gl.GeminiLiveEngine(cfg)
+    engine.vad.is_music = lambda *a, **k: False
+    engine.vad.is_speech = lambda *a, **k: False
+
+    # 1. Direct build_setup_payload check
+    engine._resumption_handle = "stale-resumption-handle-123"
+    resumed_payload = engine.build_setup_payload(fresh_session=False)
+    assert resumed_payload["setup"]["sessionResumption"] == {"handle": "stale-resumption-handle-123"}
+
+    fresh_payload = engine.build_setup_payload(fresh_session=True)
+    assert fresh_payload["setup"]["sessionResumption"] == {}
+
+    # 2. Live proactive rotation hot-handoff check
+    connections: List[Any] = []
+
+    class _MockLiveMsg:
+        def __init__(self, msg_type, data=None):
+            self.type = msg_type
+            self.data = data
+            self.extra = ""
+
+    class _MockLiveWs:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.closed = False
+            self.close_code = None
+            self.sent_payloads: List[Dict[str, Any]] = []
+            self._incoming: asyncio.Queue = asyncio.Queue()
+
+        async def send_str(self, s: str):
+            if self.closed:
+                raise ConnectionResetError("Socket closed")
+            self.sent_payloads.append(json.loads(s))
+
+        async def receive(self, timeout=None):
+            if not self._incoming.empty():
+                return self._incoming.get_nowait()
+            if self.closed:
+                return _MockLiveMsg(aiohttp.WSMsgType.CLOSED)
+            if timeout:
+                return await asyncio.wait_for(self._incoming.get(), timeout=timeout)
+            return await self._incoming.get()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            while not self.closed:
+                try:
+                    return await asyncio.wait_for(self._incoming.get(), timeout=0.05)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    if self.closed:
+                        raise StopAsyncIteration
+            raise StopAsyncIteration
+
+        async def close(self, code=1000):
+            self.closed = True
+            self.close_code = code
+
+    class _MockSession:
+        def __init__(self, *a, **k):
+            self.closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            self.closed = True
+            return False
+
+        async def close(self):
+            self.closed = True
+
+        def ws_connect(self, *a, **k):
+            ws = _MockLiveWs(len(connections))
+            ws._incoming.put_nowait(
+                _MockLiveMsg(aiohttp.WSMsgType.TEXT, json.dumps({"setupComplete": {}}))
+            )
+            connections.append(ws)
+            return ws
+
+    audio_q: asyncio.Queue = asyncio.Queue()
+    audio_q.put_nowait(b"\x01\x00" * 160)
+
+    with patch.object(gl.aiohttp, "ClientSession", _MockSession), \
+         patch.object(gl, "SESSION_PREWARM_THRESHOLD_SEC", 0.04), \
+         patch.object(gl, "SESSION_ROTATION_THRESHOLD_SEC", 0.08), \
+         patch.object(gl, "SESSION_HARD_ROTATION_SEC", 0.25):
+        stream_task = asyncio.create_task(engine._stream_from_queue(audio_q, lambda _ev: None))
+        await asyncio.sleep(0.15)
+        assert len(connections) >= 2, "Socket 2 must prewarm and swap"
+        # After hot-handoff swap, stale resumption handle must be cleared
+        assert engine._resumption_handle is None
+
+        audio_q.put_nowait(None)
+        await asyncio.wait_for(stream_task, timeout=2.0)
+
+    sock1_setup = next(p["setup"] for p in connections[0].sent_payloads if "setup" in p)
+    sock2_setup = next(p["setup"] for p in connections[1].sent_payloads if "setup" in p)
+    assert sock1_setup["sessionResumption"] == {"handle": "stale-resumption-handle-123"}
+    assert sock2_setup["sessionResumption"] == {}
+
+
+@pytest.mark.asyncio
+async def test_hybrid_vad_sends_audio_stream_end_once_per_extended_pause():
+    """send_audio sends audioStreamEnd once after >= 1.5s silence post-speech, doesn't spam, resets on new speech, and ignores initial silence."""
+    from obs_captioner.engines import gemini_live as gl
+
+    cfg = AppConfig()
+    cfg.gemini_live.api_key = "test-live-key"
+    cfg.gemini_live.enable_hybrid_vad = True
+    cfg.audio.suppress_music = False
+    cfg.audio.sentence_break_ms = 600
+    engine = gl.GeminiLiveEngine(cfg)
+    engine.vad.is_music = lambda *a, **k: False
+
+    fake_clock = [1000.0]
+    voice_flag = [False]
+    engine.vad.is_speech = lambda *a, **k: voice_flag[0]
+
+    connections: List[Any] = []
+
+    class _MockLiveMsg:
+        def __init__(self, msg_type, data=None):
+            self.type = msg_type
+            self.data = data
+            self.extra = ""
+
+    class _MockLiveWs:
+        def __init__(self):
+            self.closed = False
+            self.sent_payloads: List[Dict[str, Any]] = []
+            self._incoming: asyncio.Queue = asyncio.Queue()
+
+        async def send_str(self, s: str):
+            if self.closed:
+                raise ConnectionResetError("Socket closed")
+            self.sent_payloads.append(json.loads(s))
+
+        async def receive(self, timeout=None):
+            if not self._incoming.empty():
+                return self._incoming.get_nowait()
+            if self.closed:
+                return _MockLiveMsg(aiohttp.WSMsgType.CLOSED)
+            if timeout:
+                return await asyncio.wait_for(self._incoming.get(), timeout=timeout)
+            return await self._incoming.get()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            while not self.closed:
+                try:
+                    return await asyncio.wait_for(self._incoming.get(), timeout=0.05)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    if self.closed:
+                        raise StopAsyncIteration
+            raise StopAsyncIteration
+
+        async def close(self, code=1000):
+            self.closed = True
+
+    class _MockSession:
+        def __init__(self, *a, **k):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+        def ws_connect(self, *a, **k):
+            ws = _MockLiveWs()
+            ws._incoming.put_nowait(
+                _MockLiveMsg(aiohttp.WSMsgType.TEXT, json.dumps({"setupComplete": {}}))
+            )
+            connections.append(ws)
+            return ws
+
+    def _stream_end_count(ws: _MockLiveWs) -> int:
+        return sum(
+            1
+            for p in ws.sent_payloads
+            if p.get("realtimeInput", {}).get("audioStreamEnd") is True
+        )
+
+    audio_q: asyncio.Queue = asyncio.Queue()
+    pcm = b"\x01\x00" * 160
+
+    async def _push_and_wait(t: float, is_voice: bool):
+        fake_clock[0] = t
+        voice_flag[0] = is_voice
+        audio_q.put_nowait(pcm)
+        for _ in range(40):
+            if audio_q.empty():
+                break
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.015)
+
+    with patch.object(gl.aiohttp, "ClientSession", _MockSession), \
+         patch.object(gl.time, "time", side_effect=lambda: fake_clock[0]):
+        stream_task = asyncio.create_task(engine._stream_from_queue(audio_q, lambda _ev: None))
+        for _ in range(40):
+            if connections:
+                break
+            await asyncio.sleep(0.01)
+        assert len(connections) == 1
+        ws = connections[0]
+
+        # 1. Initial silence before any speech must NOT fire audioStreamEnd
+        await _push_and_wait(1000.0, False)
+        await _push_and_wait(1003.0, False)
+        assert _stream_end_count(ws) == 0
+
+        # 2. Speech followed by short 0.5s pause (< 1.5s) must NOT fire audioStreamEnd
+        await _push_and_wait(1004.0, True)
+        await _push_and_wait(1004.5, False)
+        assert _stream_end_count(ws) == 0
+
+        # 3. Extended pause >= 1.5s fires audioStreamEnd exactly once
+        await _push_and_wait(1005.6, False)
+        assert _stream_end_count(ws) == 1
+
+        # 4. Continued silence does NOT spam audioStreamEnd
+        await _push_and_wait(1007.5, False)
+        await _push_and_wait(1010.0, False)
+        assert _stream_end_count(ws) == 1
+
+        # 5. New speech resets the guard; next extended pause fires audioStreamEnd again
+        await _push_and_wait(1011.0, True)
+        await _push_and_wait(1012.6, False)
+        assert _stream_end_count(ws) == 2
+
+        audio_q.put_nowait(None)
+        await asyncio.wait_for(stream_task, timeout=2.0)
+
+
+def test_session_cumulative_hallucination_in_old_turn_does_not_suppress_new_delta():
+    """A hallucination pattern in an already-finalized prefix must not block a clean new delta, while a hallucinated new delta is still suppressed."""
+    from obs_captioner.formatter import is_hallucinated_or_leaked_text
+
+    cfg = AppConfig()
+    cfg.gemini_live.api_key = "test-live-key"
+    engine = GeminiLiveEngine(cfg)
+
+    prior_turn = "Welcome everyone to our Sunday morning gathering. We say amen, amen, amen, amen together."
+    assert is_hallucinated_or_leaked_text(prior_turn) is True
+
+    # Seed session prefix state with a prior turn containing a hallucination-filter pattern
+    engine._append_session_prefix(prior_turn)
+    engine._reset_turn_state()
+    assert engine._session_has_prior_turn is True
+
+    # 1. Cumulative final with clean new sentence appended must pass through and emit only the clean delta
+    clean_new = "Let us open our Bibles to Romans chapter eight."
+    cumulative_clean = f"{prior_turn} {clean_new}"
+    assert is_hallucinated_or_leaked_text(cumulative_clean) is True
+
+    parsed_clean = engine.parse_server_message({
+        "serverContent": {
+            "inputTranscription": {"text": cumulative_clean},
+        }
+    })
+    assert len(parsed_clean) == 1
+    assert parsed_clean[0].is_final is True
+
+    emitted = engine._segment_streaming_event(parsed_clean[0].text, is_final=True)
+    assert [e.text for e in emitted] == [clean_new]
+
+    # 2. Cumulative final whose NEW delta is itself hallucinated must still be suppressed
+    hallucinated_new = "Let's break down the thought process for this question."
+    assert is_hallucinated_or_leaked_text(hallucinated_new) is True
+    cumulative_bad = f"{prior_turn} {clean_new} {hallucinated_new}"
+
+    parsed_bad = engine.parse_server_message({
+        "serverContent": {
+            "inputTranscription": {"text": cumulative_bad},
+        }
+    })
+    assert parsed_bad == []
+
+    # 3. Defensive guard in _segment_streaming_event also suppresses hallucinated remaining_text
+    direct_bad = engine._segment_streaming_event(hallucinated_new, is_final=True)
+    assert direct_bad == []
+
 
 
 

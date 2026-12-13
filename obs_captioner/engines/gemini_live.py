@@ -71,11 +71,27 @@ class _TurnStateSnapshot:
     session_finalized_sentence_tokens: List[List[str]] = field(default_factory=list)
     session_has_prior_turn: bool = False
 
+
+@dataclass
+class _VadPauseState:
+    speech_active: bool = False
+    speech_start_time: float = 0.0
+    last_speech_time: float = 0.0
+    stream_end_sent: bool = False
+
+
 # Session duration thresholds for proactive graceful rotation (Google 600s ceiling)
 SESSION_PREWARM_THRESHOLD_SEC = 505.0   # (~8.4 minutes) start background pre-warm of replacement socket
 SESSION_ROTATION_THRESHOLD_SEC = 510.0  # (~8.5 minutes) preferred natural pause rotation threshold
 SESSION_HARD_ROTATION_SEC = 540.0       # (9.0 minutes) forced handover ceiling
 PREWARM_CONNECT_TIMEOUT = 5.0
+
+# gemini-transcribe-live-1 has a 32,768-token input ceiling (~21.8 min at 25 tok/s);
+# chaining sessionResumption across proactive rotations caused ~0.55x real-time lag
+# after ~80 min of service on 2026-12-13.
+CONTEXT_COMPRESSION_TRIGGER_TOKENS = 12000
+CONTEXT_COMPRESSION_TARGET_TOKENS = 6000
+VAD_PAUSE_STREAM_END_MIN_SEC = 1.5
 
 
 
@@ -1146,7 +1162,7 @@ class GeminiLiveEngine(BaseSTTEngine):
         key = self._get_api_key()
         return f"{GEMINI_LIVE_WS_URL}?key={key}"
 
-    def build_setup_payload(self, force_transcribe: bool = False) -> Dict[str, Any]:
+    def build_setup_payload(self, force_transcribe: bool = False, *, fresh_session: bool = False) -> Dict[str, Any]:
         """Construct the official Gemini Live Transcribe setup payload.
 
         Matches: https://ai.google.dev/gemini-api/docs/live-api/live-transcribe#websockets
@@ -1224,11 +1240,14 @@ class GeminiLiveEngine(BaseSTTEngine):
                 "generationConfig": gen_config,
                 "inputAudioTranscription": input_audio_transcription,
                 "contextWindowCompression": {
-                    "slidingWindow": {}
+                    "triggerTokens": CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+                    "slidingWindow": {
+                        "targetTokens": CONTEXT_COMPRESSION_TARGET_TOKENS,
+                    },
                 },
             }
         }
-        if self._resumption_handle:
+        if self._resumption_handle and not fresh_session:
             setup_dict["setup"]["sessionResumption"] = {"handle": self._resumption_handle}
         else:
             setup_dict["setup"]["sessionResumption"] = {}
@@ -1281,10 +1300,17 @@ class GeminiLiveEngine(BaseSTTEngine):
 
         if isinstance(final_obj, dict) and final_obj.get("text"):
             raw_in = str(final_obj["text"]).strip()
-            if raw_in and not is_hallucinated_or_leaked_text(raw_in):
-                input_text = raw_in
-            elif raw_in:
-                logger.warning(f"Suppressed hallucinated final transcript from Gemini Live: {raw_in}")
+            if raw_in:
+                if self._session_has_prior_turn:
+                    delta, _ = self._strip_anchored_session_prefix(raw_in)
+                    if not is_hallucinated_or_leaked_text(delta):
+                        input_text = raw_in
+                    else:
+                        logger.warning(f"Suppressed hallucinated final transcript delta from Gemini Live: {delta}")
+                elif not is_hallucinated_or_leaked_text(raw_in):
+                    input_text = raw_in
+                else:
+                    logger.warning(f"Suppressed hallucinated final transcript from Gemini Live: {raw_in}")
 
         if isinstance(output_obj, dict) and output_obj.get("text"):
             raw_out = str(output_obj["text"]).strip()
@@ -1788,6 +1814,9 @@ class GeminiLiveEngine(BaseSTTEngine):
             self._last_disconnect_mono = 0.0
             if remaining_text:
                 remaining_text = self._strip_recent_sentence_echo(remaining_text)
+            if remaining_text and is_hallucinated_or_leaked_text(remaining_text):
+                logger.warning(f"Suppressed hallucinated final transcript segment from Gemini Live: {remaining_text}")
+                return out
             if not remaining_text:
                 return out
 
@@ -2774,7 +2803,10 @@ class GeminiLiveEngine(BaseSTTEngine):
                                     )
                                     self._go_away_received = True
                                     if prewarm_task is None:
-                                        pw_payload = self.build_setup_payload(force_transcribe=use_interp_sidecar)
+                                        pw_payload = self.build_setup_payload(
+                                            force_transcribe=use_interp_sidecar,
+                                            fresh_session=True,
+                                        )
                                         prewarm_task = asyncio.create_task(
                                             self._connect_and_setup(ws_url, ssl_context, pw_payload)
                                         )
@@ -2904,9 +2936,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                 async def send_audio():
                     nonlocal active_ws, active_session, session_start_time
                     nonlocal rotation_requested, is_rotating, prewarm_task, is_replaying_backlog
-                    speech_active = False
-                    speech_start_time = 0.0
-                    last_speech_time = 0.0
+                    vad_state = _VadPauseState()
                     last_prewarm_fail_time = 0.0
 
                     eof = False
@@ -2932,7 +2962,10 @@ class GeminiLiveEngine(BaseSTTEngine):
                                 logger.info(
                                     f"Pre-warming replacement Gemini Live session (session age: {elapsed_session:.1f}s, goAway: {self._go_away_received})..."
                                 )
-                                current_setup = self.build_setup_payload(force_transcribe=use_interp_sidecar)
+                                current_setup = self.build_setup_payload(
+                                    force_transcribe=use_interp_sidecar,
+                                    fresh_session=True,
+                                )
                                 prewarm_task = asyncio.create_task(
                                     self._connect_and_setup(ws_url, ssl_context, current_setup)
                                 )
@@ -2959,13 +2992,13 @@ class GeminiLiveEngine(BaseSTTEngine):
                                 else:
                                     should_rotate = (
                                         self._go_away_received
-                                        or (elapsed_session >= SESSION_ROTATION_THRESHOLD_SEC and not speech_active)
+                                        or (elapsed_session >= SESSION_ROTATION_THRESHOLD_SEC and not vad_state.speech_active)
                                         or (elapsed_session >= SESSION_HARD_ROTATION_SEC)
                                     )
                                     if should_rotate:
                                         logger.info(
                                             f"Gemini Live seamless hot-handoff rotation triggered at {elapsed_session:.1f}s "
-                                            f"(speech_active={speech_active}, goAway={self._go_away_received})."
+                                            f"(speech_active={vad_state.speech_active}, goAway={self._go_away_received})."
                                         )
                                         is_rotating = True
                                         self._rotation_in_progress = True
@@ -3004,9 +3037,11 @@ class GeminiLiveEngine(BaseSTTEngine):
                                             self.rotation_count += 1
                                             self.last_rotation_time = time.time()
                                             self._go_away_received = False
+                                            self._resumption_handle = None
 
                                             self._reset_turn_state()
                                             self._reset_session_prefix_state()
+                                            vad_state.stream_end_sent = False
                                             # 3. Cancel receive_loop(old_ws) so _drain_and_close is the sole reader
                                             old_recv_subtask = current_recv_subtask
                                             switch_receiver(new_ws)
@@ -3050,13 +3085,14 @@ class GeminiLiveEngine(BaseSTTEngine):
                                 is_music_active = self.vad.is_music(pcm_chunk, strict=strict_music)
 
                             if suppress_music and strict_music and is_music_active:
-                                if speech_active:
-                                    speech_active = False
-                                    speech_start_time = 0.0
+                                if vad_state.speech_active:
+                                    vad_state.speech_active = False
+                                    vad_state.speech_start_time = 0.0
                                     try:
                                         await active_ws.send_str(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
                                     except Exception:
                                         pass
+                                    vad_state.stream_end_sent = True
                                 continue
 
                             if interp_q is not None:
@@ -3104,14 +3140,15 @@ class GeminiLiveEngine(BaseSTTEngine):
                             )
                             is_voice = self.vad.is_speech(pcm_chunk)
                             if is_voice:
-                                if not speech_active:
-                                    speech_active = True
-                                    speech_start_time = now
-                                last_speech_time = now
+                                if not vad_state.speech_active:
+                                    vad_state.speech_active = True
+                                    vad_state.speech_start_time = now
+                                vad_state.last_speech_time = now
+                                vad_state.stream_end_sent = False
                             else:
-                                silence_dur = (now - last_speech_time) if last_speech_time > 0.0 else 0.0
-                                if speech_active and silence_dur >= min(0.35, current_pause_threshold):
-                                    speech_active = False
+                                silence_dur = (now - vad_state.last_speech_time) if vad_state.last_speech_time > 0.0 else 0.0
+                                if vad_state.speech_active and silence_dur >= min(0.35, current_pause_threshold):
+                                    vad_state.speech_active = False
                                 is_hybrid_vad = getattr(self.config.gemini_live, "enable_hybrid_vad", enable_hybrid_vad)
                                 if is_hybrid_vad or silence_dur >= 2.0:
                                     eff_pause_thresh = (
@@ -3120,7 +3157,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                                         else max(2.0, current_pause_threshold)
                                     )
                                     vad_event = self._maybe_finalize_on_vad_pause(
-                                        speech_active=speech_active,
+                                        speech_active=vad_state.speech_active,
                                         silence_duration=silence_dur,
                                         pause_threshold=eff_pause_thresh,
                                         mono_now=mono_now,
@@ -3132,6 +3169,19 @@ class GeminiLiveEngine(BaseSTTEngine):
                                                 await res
                                         except Exception as ve:
                                             logger.debug(f"Hybrid VAD pause finalization error: {ve}")
+                                    if vad_state.last_speech_time > 0.0 and not vad_state.stream_end_sent:
+                                        stream_end_thresh = max(
+                                            VAD_PAUSE_STREAM_END_MIN_SEC,
+                                            current_pause_threshold * 2.5,
+                                        )
+                                        if silence_dur >= stream_end_thresh:
+                                            try:
+                                                await active_ws.send_str(
+                                                    json.dumps({"realtimeInput": {"audioStreamEnd": True}})
+                                                )
+                                            except Exception:
+                                                pass
+                                            vad_state.stream_end_sent = True
 
                     stream_state["finished"] = (eof or not self.is_running) and (active_ws is not None and not active_ws.closed)
                     if active_ws is not None and not active_ws.closed:
