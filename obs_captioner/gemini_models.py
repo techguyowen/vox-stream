@@ -76,6 +76,53 @@ CANONICAL_TRANSCRIBE_FALLBACK = "gemini-transcribe-live-1"
 CANONICAL_TRANSLATE_FALLBACK = "gemini-3.5-live-translate-preview"
 CANONICAL_GENERAL_FALLBACK = "gemini-3.8-flash"
 
+MODEL_DISPLAY_NAMES: Dict[str, str] = {
+    "gemini-transcribe-live-1": "Gemini Transcribe Live 1",
+    "gemini-3.5-transcribe-live": "Gemini 3.5 Transcribe Live",
+    "gemini-3.5-transcribe-live-preview": "Gemini 3.5 Transcribe Live Preview",
+    "gemini-3.5-transcribe": "Gemini 3.5 Transcribe",
+    "gemini-live-1": "Gemini Live 1",
+    "gemini-live-duplex-1": "Gemini Live Duplex 1",
+    "gemini-4-live": "Gemini 4 Live",
+    "gemini-4-live-translate": "Gemini 4 Live Translate",
+    "gemini-3.5-live-translate-preview": "Gemini 3.5 Live Translate Preview",
+    "gemini-3.8-live": "Gemini 3.8 Live",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+    "gemini-3.1-flash-live-preview": "Gemini 3.1 Flash Live Preview",
+    "gemini-3.1-pro-preview": "Gemini 3.1 Pro Preview",
+    "gemini-3.1-flash-lite": "Gemini 3.1 Flash-Lite",
+}
+
+
+def format_gemini_model_display_name(model_id: Optional[str]) -> str:
+    """Format a Gemini model ID into a human-friendly display name."""
+    clean_id = (model_id or "").strip()
+    if clean_id.startswith("models/"):
+        clean_id = clean_id[len("models/"):].strip()
+    if not clean_id:
+        clean_id = CANONICAL_TRANSCRIBE_FALLBACK
+
+    if clean_id in MODEL_DISPLAY_NAMES:
+        return MODEL_DISPLAY_NAMES[clean_id]
+
+    lowered = clean_id.lower()
+    if lowered in MODEL_DISPLAY_NAMES:
+        return MODEL_DISPLAY_NAMES[lowered]
+
+    parts: List[str] = []
+    for token in clean_id.split("-"):
+        if not token:
+            continue
+        tok_low = token.lower()
+        if tok_low in ("stt", "tts"):
+            parts.append(tok_low.upper())
+        elif any(ch.isdigit() for ch in token):
+            parts.append(token)
+        else:
+            parts.append(token.capitalize())
+    return " ".join(parts) if parts else MODEL_DISPLAY_NAMES[CANONICAL_TRANSCRIBE_FALLBACK]
+
 # Default built-in catalog for speech-to-text / live transcription
 DEFAULT_TRANSCRIBE_MODELS: List[Dict[str, Any]] = [
     {
@@ -114,6 +161,22 @@ DEFAULT_TRANSCRIBE_MODELS: List[Dict[str, Any]] = [
         "id": "gemini-3.1-flash-live-preview",
         "name": "Gemini 3.1 Flash Live Preview (Voice Agent)",
         "description": "Next-generation low-latency multimodal realtime audio model.",
+        "is_live": True,
+        "is_default": False,
+        "is_deprecated": False,
+    },
+    {
+        "id": "gemini-live-1",
+        "name": "Gemini Live 1 (Native Audio Live)",
+        "description": "Low-latency native-audio Gemini Live model for real-time speech transcription.",
+        "is_live": True,
+        "is_default": False,
+        "is_deprecated": False,
+    },
+    {
+        "id": "gemini-4-live",
+        "name": "Gemini 4 Live (Native Audio Live)",
+        "description": "Gemini 4 native-audio Live model for real-time speech transcription.",
         "is_live": True,
         "is_default": False,
         "is_deprecated": False,

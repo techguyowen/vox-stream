@@ -1934,7 +1934,7 @@ async def test_proactive_rotation_uses_fresh_session_without_chaining_resumption
 
 @pytest.mark.asyncio
 async def test_hybrid_vad_sends_audio_stream_end_once_per_extended_pause():
-    """send_audio sends audioStreamEnd once after >= 1.5s silence post-speech, doesn't spam, resets on new speech, and ignores initial silence."""
+    """send_audio sends audioStreamEnd once after >= 2.5s silence post-speech, doesn't spam, resets on new speech, and ignores initial silence."""
     from obs_captioner.engines import gemini_live as gl
 
     cfg = AppConfig()
@@ -2042,23 +2042,23 @@ async def test_hybrid_vad_sends_audio_stream_end_once_per_extended_pause():
         await _push_and_wait(1003.0, False)
         assert _stream_end_count(ws) == 0
 
-        # 2. Speech followed by short 0.5s pause (< 1.5s) must NOT fire audioStreamEnd
+        # 2. Speech followed by 1.5s pause (< 2.5s) must NOT fire audioStreamEnd
         await _push_and_wait(1004.0, True)
-        await _push_and_wait(1004.5, False)
+        await _push_and_wait(1005.5, False)
         assert _stream_end_count(ws) == 0
 
-        # 3. Extended pause >= 1.5s fires audioStreamEnd exactly once
-        await _push_and_wait(1005.6, False)
+        # 3. Extended pause >= 2.5s fires audioStreamEnd exactly once
+        await _push_and_wait(1006.6, False)
         assert _stream_end_count(ws) == 1
 
         # 4. Continued silence does NOT spam audioStreamEnd
-        await _push_and_wait(1007.5, False)
-        await _push_and_wait(1010.0, False)
+        await _push_and_wait(1008.5, False)
+        await _push_and_wait(1011.0, False)
         assert _stream_end_count(ws) == 1
 
-        # 5. New speech resets the guard; next extended pause fires audioStreamEnd again
-        await _push_and_wait(1011.0, True)
-        await _push_and_wait(1012.6, False)
+        # 5. New speech resets the guard; next extended pause (>= 2.5s) fires audioStreamEnd again
+        await _push_and_wait(1012.0, True)
+        await _push_and_wait(1014.6, False)
         assert _stream_end_count(ws) == 2
 
         audio_q.put_nowait(None)
@@ -2112,6 +2112,249 @@ def test_session_cumulative_hallucination_in_old_turn_does_not_suppress_new_delt
     # 3. Defensive guard in _segment_streaming_event also suppresses hallucinated remaining_text
     direct_bad = engine._segment_streaming_event(hallucinated_new, is_final=True)
     assert direct_bad == []
+
+
+@pytest.mark.asyncio
+async def test_rotation_drain_and_turn1_interim_delta_hallucination_not_falsely_suppressed():
+    """Verify multi-sentence Turn 1 and post-rotation _drain_and_close emit clean trailing sentences even if Turn 1 contained a hallucination-filter pattern, while suppressing hallucinated trailing deltas."""
+    from obs_captioner.engines.gemini_live import _norm_word
+    from obs_captioner.formatter import is_hallucinated_or_leaked_text
+
+    cfg = AppConfig()
+    cfg.gemini_live.api_key = "test-live-key"
+    cfg.audio.suppress_music = False
+    engine = GeminiLiveEngine(cfg)
+
+    turn1_prefix = "Welcome everyone to our Sunday morning gathering. We say amen, amen, amen, amen together."
+    assert is_hallucinated_or_leaked_text(turn1_prefix) is True
+
+    # Part A: Multi-sentence Turn 1 (_session_has_prior_turn == False, _session_finalized_tokens non-empty)
+    engine._append_session_prefix(turn1_prefix)
+    assert engine._session_has_prior_turn is False
+    assert len(engine._session_finalized_tokens) >= 4
+
+    clean_tail = "Let us open our Bibles to Romans chapter eight."
+    cumulative_clean = f"{turn1_prefix} {clean_tail}"
+    assert is_hallucinated_or_leaked_text(cumulative_clean) is True
+
+    parsed_turn1 = engine.parse_server_message({
+        "serverContent": {
+            "inputTranscription": {"text": cumulative_clean},
+        }
+    })
+    assert len(parsed_turn1) == 1
+    assert parsed_turn1[0].is_final is True
+    emitted_turn1 = engine._segment_streaming_event(parsed_turn1[0].text, is_final=True)
+    assert [e.text for e in emitted_turn1] == [clean_tail]
+
+    # Hallucinated trailing delta in Turn 1 must still be suppressed
+    hallucinated_tail = "Let's break down the thought process for this question."
+    assert is_hallucinated_or_leaked_text(hallucinated_tail) is True
+    parsed_turn1_bad = engine.parse_server_message({
+        "serverContent": {
+            "inputTranscription": {"text": f"{cumulative_clean} {hallucinated_tail}"},
+        }
+    })
+    assert parsed_turn1_bad == []
+
+    # Part B: Post-rotation _drain_and_close (_session_has_prior_turn == False, drain_session_tokens populated)
+    drain_tokens = [_norm_word(w) for w in turn1_prefix.split() if _norm_word(w)]
+    drain_sentence_tokens = [
+        [_norm_word(w) for w in s.split() if _norm_word(w)]
+        for s in ("Welcome everyone to our Sunday morning gathering.", "We say amen, amen, amen, amen together.")
+    ]
+    engine._reset_turn_state()
+    engine._reset_session_prefix_state()
+    assert engine._session_has_prior_turn is False
+
+    class _MockMsg:
+        def __init__(self, msg_type, data=None):
+            self.type = msg_type
+            self.data = data
+
+    class _MockWs:
+        def __init__(self, payloads):
+            self.closed = False
+            self._q = asyncio.Queue()
+            for p in payloads:
+                self._q.put_nowait(_MockMsg(aiohttp.WSMsgType.TEXT, json.dumps(p)))
+
+        async def send_str(self, s):
+            pass
+
+        async def receive(self, timeout=None):
+            if self._q.empty():
+                raise asyncio.TimeoutError
+            return self._q.get_nowait()
+
+        async def close(self):
+            self.closed = True
+
+    class _MockSession:
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    # 1) Clean trailing sentence in drain emits only clean_tail
+    drained_clean = []
+    ws_clean = _MockWs([
+        {
+            "serverContent": {
+                "inputTranscription": {"text": cumulative_clean},
+                "turnComplete": True,
+            }
+        }
+    ])
+    await engine._drain_and_close(
+        _MockSession(),
+        ws_clean,
+        on_transcript=lambda ev: drained_clean.append(ev),
+        drain_turn_prefix=turn1_prefix,
+        drain_session_tokens=list(drain_tokens),
+        drain_session_sentence_tokens=[list(st) for st in drain_sentence_tokens],
+        drain_session_has_prior_turn=False,
+    )
+    assert [e.text for e in drained_clean] == [clean_tail]
+
+    # 2) Hallucinated trailing delta in drain is suppressed
+    drained_bad = []
+    ws_bad = _MockWs([
+        {
+            "serverContent": {
+                "inputTranscription": {"text": f"{turn1_prefix} {hallucinated_tail}"},
+                "turnComplete": True,
+            }
+        }
+    ])
+    await engine._drain_and_close(
+        _MockSession(),
+        ws_bad,
+        on_transcript=lambda ev: drained_bad.append(ev),
+        drain_turn_prefix=turn1_prefix,
+        drain_session_tokens=list(drain_tokens),
+        drain_session_sentence_tokens=[list(st) for st in drain_sentence_tokens],
+        drain_session_has_prior_turn=False,
+    )
+    assert drained_bad == []
+
+
+def test_fresh_session_rotation_accumulates_token_usage_and_live1_pricing():
+    """Token usage accumulates across fresh socket rotations and prices gemini-transcribe-live-1 vs 3.5 correctly."""
+    cfg = AppConfig()
+    cfg.gemini_live.model = "gemini-transcribe-live-1"
+    engine = GeminiLiveEngine(cfg)
+
+    # Socket 1 reports usage
+    engine.parse_server_message({
+        "usageMetadata": {"promptTokenCount": 4500, "responseTokenCount": 300},
+        "serverContent": {},
+    })
+    engine._rollover_socket_token_usage()
+
+    # Fresh Socket 2 reports lower per-socket usage
+    engine.parse_server_message({
+        "usageMetadata": {"promptTokenCount": 2000, "responseTokenCount": 150},
+        "serverContent": {},
+    })
+
+    stats_live1 = engine.get_session_stats()["token_usage"]
+    assert stats_live1["prompt_tokens"] == 6500
+    assert stats_live1["response_tokens"] == 450
+    assert stats_live1["cost_rate_per_hour"] == "$0.38 / hr"
+
+    # Legacy 3.5 model pricing check
+    engine.config.gemini_live.model = "gemini-3.5-transcribe-live"
+    stats_35 = engine.get_session_stats()["token_usage"]
+    assert stats_35["cost_rate_per_hour"] == "$0.54 / hr"
+
+
+def test_dynamic_system_instruction_and_capped_custom_vocabulary():
+    """System instruction reflects dynamic model names & mode, and church vocabulary is capped at <= 100 high-value terms."""
+    cfg = AppConfig()
+    cfg.general.church_mode = True
+    cfg.gemini_live.mode = "SMART"
+    cfg.gemini_live.smart_transcription = True
+
+    cfg.gemini_live.model = "gemini-transcribe-live-1"
+    eng = GeminiLiveEngine(cfg)
+    instr_live1 = eng._build_system_instruction()
+    assert "Gemini Transcribe Live 1" in instr_live1
+    assert "never as voice-editing commands" in instr_live1
+
+    cfg.gemini_live.model = "gemini-3.5-transcribe-live"
+    instr_35 = eng._build_system_instruction()
+    assert "Gemini 3.5 Transcribe Live" in instr_35
+
+    cfg.gemini_live.model = "gemini-4-live"
+    instr_4 = eng._build_system_instruction()
+    assert "Gemini 4 Live" in instr_4
+
+    # VERBATIM mode omits anti-voice-edit guard
+    cfg.gemini_live.model = "gemini-transcribe-live-1"
+    cfg.gemini_live.mode = "VERBATIM"
+    instr_verbatim = eng._build_system_instruction()
+    assert "never as voice-editing commands" not in instr_verbatim
+    assert "verbatim" in instr_verbatim
+
+    # Church vocabulary is capped at <= 100 and excludes noisy multi-word phrases
+    cfg.vocabulary.terms = {}
+    vocab = eng._get_effective_custom_vocabulary()
+    assert len(vocab) <= 100
+    assert "he took a cup" not in vocab
+    assert "picked back up" not in vocab
+
+
+def test_native_audio_live_1_setup_payload_and_leading_dot_cleanup():
+    """Verify native-audio Live models (gemini-live-1, gemini-4-live) setup payloads, error handling, and leading-dot cleanup."""
+    for model_id, display_label in (
+        ("gemini-live-1", "Gemini Live 1"),
+        ("gemini-4-live", "Gemini 4 Live"),
+    ):
+        cfg = AppConfig()
+        cfg.gemini_live.api_key = "test-key"
+        cfg.gemini_live.model = model_id
+        cfg.gemini_live.language_codes = ["en-US"]
+        cfg.vocabulary.terms = {"Eucharist": 1}
+
+        eng = GeminiLiveEngine(cfg)
+        payload = eng.build_setup_payload()
+        setup = payload["setup"]
+
+        assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
+        assert setup["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+        assert setup["inputAudioTranscription"] == {"languageCodes": ["en-US"]}
+        assert "mode" not in setup["inputAudioTranscription"]
+        assert "customVocabulary" not in setup["inputAudioTranscription"]
+
+        sys_text = setup["systemInstruction"]["parts"][0]["text"]
+        assert display_label in sys_text
+        assert "passive silent listener" in sys_text
+        assert "zero spoken audio responses" in sys_text
+
+    assert (
+        GeminiLiveEngine._is_invalid_key_failure(
+            "The requested combination of response modalities (TEXT) is not supported",
+            1007,
+        )
+        is False
+    )
+    assert GeminiLiveEngine._is_invalid_key_failure("API key not valid", 1007) is True
+
+    cfg = AppConfig()
+    cfg.gemini_live.model = "gemini-live-1"
+    eng = GeminiLiveEngine(cfg)
+    parsed = eng.parse_server_message(
+        {
+            "serverContent": {
+                "inputTranscription": {"text": ". He told them another parable."}
+            }
+        }
+    )
+    assert len(parsed) == 1
+    assert parsed[0].text == "He told them another parable."
+    assert parsed[0].is_final is True
 
 
 

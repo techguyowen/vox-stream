@@ -36,6 +36,7 @@ from ..gemini_models import (
     check_gemini_dns_liveness,
     get_fallback_model_id,
     check_model_deprecation,
+    format_gemini_model_display_name,
 )
 
 logger = logging.getLogger("obs_captioner.engine.gemini")
@@ -81,9 +82,9 @@ class _VadPauseState:
 
 
 # Session duration thresholds for proactive graceful rotation (Google 600s ceiling)
-SESSION_PREWARM_THRESHOLD_SEC = 505.0   # (~8.4 minutes) start background pre-warm of replacement socket
-SESSION_ROTATION_THRESHOLD_SEC = 510.0  # (~8.5 minutes) preferred natural pause rotation threshold
-SESSION_HARD_ROTATION_SEC = 540.0       # (9.0 minutes) forced handover ceiling
+SESSION_PREWARM_THRESHOLD_SEC = 175.0   # (~2.9 minutes) start background pre-warm of replacement socket
+SESSION_ROTATION_THRESHOLD_SEC = 180.0  # (3.0 minutes) preferred natural pause rotation threshold
+SESSION_HARD_ROTATION_SEC = 240.0       # (4.0 minutes) forced handover ceiling
 PREWARM_CONNECT_TIMEOUT = 5.0
 
 # gemini-transcribe-live-1 has a 32,768-token input ceiling (~21.8 min at 25 tok/s);
@@ -91,7 +92,26 @@ PREWARM_CONNECT_TIMEOUT = 5.0
 # after ~80 min of service on 2026-12-13.
 CONTEXT_COMPRESSION_TRIGGER_TOKENS = 12000
 CONTEXT_COMPRESSION_TARGET_TOKENS = 6000
-VAD_PAUSE_STREAM_END_MIN_SEC = 1.5
+VAD_PAUSE_STREAM_END_MIN_SEC = 2.5
+
+RECOMMENDED_CUSTOM_VOCAB_LIMIT = 100
+MAX_CUSTOM_VOCAB_API_LIMIT = 1000
+
+GEMINI_CHURCH_BIASING_TERMS: Tuple[str, ...] = (
+    "Jesus Christ", "Holy Spirit", "Doxology", "Benediction", "Pentecost",
+    "Eucharist", "Gethsemane", "Golgotha", "Calvary", "Hallelujah",
+    "Alleluia", "Hosanna", "Maranatha", "Immanuel", "Yahweh",
+    "Propitiation", "Sanctification", "Justification", "Atonement", "Eschatology",
+    "Hermeneutics", "Exegesis", "Soteriology", "Incarnation", "Resurrection",
+    "Crucifixion", "Apostles' Creed", "Nicene Creed", "Sermon on the Mount", "Great Commission",
+    "Gaudete", "Epiphany", "Advent", "Lenten", "Genesis",
+    "Exodus", "Leviticus", "Deuteronomy", "Nehemiah", "Ecclesiastes",
+    "Isaiah", "Jeremiah", "Lamentations", "Ezekiel", "Habakkuk",
+    "Zephaniah", "Zechariah", "Malachi", "Matthew", "Romans",
+    "1 Corinthians", "2 Corinthians", "Galatians", "Ephesians", "Philippians",
+    "Colossians", "1 Thessalonians", "2 Thessalonians", "1 Timothy", "2 Timothy",
+    "Philemon", "Hebrews", "1 Peter", "2 Peter", "Revelation",
+)
 
 
 
@@ -877,7 +897,11 @@ class GeminiLiveEngine(BaseSTTEngine):
     """Real-time streaming speech transcription using Gemini 3.5 Transcribe Live."""
 
     def __init__(self, config: AppConfig):
-        super().__init__("Gemini 3.5 Transcribe Live")
+        super().__init__(
+            format_gemini_model_display_name(
+                getattr(config.gemini_live, "model", "") or "gemini-transcribe-live-1"
+            )
+        )
         self.config = config
         self.api_key = config.gemini_live.api_key or os.environ.get("GEMINI_API_KEY", "")
         self.is_running = False
@@ -900,6 +924,10 @@ class GeminiLiveEngine(BaseSTTEngine):
         # Token usage & cost tracking (usageMetadata maxima + streamed audio duration)
         self._prompt_tokens: int = 0
         self._response_tokens: int = 0
+        self._completed_sessions_prompt_tokens: int = 0
+        self._completed_sessions_response_tokens: int = 0
+        self._current_socket_prompt_max: int = 0
+        self._current_socket_response_max: int = 0
         self._audio_seconds_streamed: float = 0.0
 
         # Per-turn incremental sentence segmentation & prefix tracking
@@ -939,6 +967,10 @@ class GeminiLiveEngine(BaseSTTEngine):
             suppress_music=getattr(config.audio, "suppress_music", True),
             suppress_music_strict=getattr(config.audio, "suppress_music_strict", False),
         )
+
+    def _get_model_display_name(self) -> str:
+        raw_model = (getattr(self.config.gemini_live, "model", "") or "gemini-transcribe-live-1").strip()
+        return format_gemini_model_display_name(raw_model)
 
     async def measure_ping(self) -> Optional[float]:
         """Probe network round-trip ping time to Google Gemini API servers.
@@ -991,9 +1023,9 @@ class GeminiLiveEngine(BaseSTTEngine):
           3. Active organization profile terms, leaders, programs, and venues (profiles/*.json)
           4. When church_mode is enabled:
              - Configured church name and campus terms (ChurchLexiconFormatter.generate_church_name_terms)
-             - Canonical sacred titles, biblical figures, holy places, doctrines (ChurchLexiconFormatter.CHURCH_TERMS.values())
-             - Canonical books of the Bible (ChurchLexiconFormatter.BOOKS_OF_BIBLE.values())
              - Custom censor whitelist words (config.censor.custom_whitelist)
+             - Curated high-value sacred/liturgical/biblical biasing terms (GEMINI_CHURCH_BIASING_TERMS),
+               capped at RECOMMENDED_CUSTOM_VOCAB_LIMIT (100) to preserve biasing precision.
           5. When church_mode is disabled:
              - ZERO church terms, liturgy, or biblical books are added.
 
@@ -1002,7 +1034,7 @@ class GeminiLiveEngine(BaseSTTEngine):
           - Case-insensitive deduplication that retains the properly capitalized canonical representation.
           - Enforces Gemini Live API limit of 1,000 terms.
         """
-        candidates: List[str] = []
+        primary_candidates: List[str] = []
         church_name = (getattr(self.config.general, "church_name", "") or "").strip()
         church_mode = getattr(self.config.general, "church_mode", True)
 
@@ -1010,7 +1042,7 @@ class GeminiLiveEngine(BaseSTTEngine):
         raw_vocab = getattr(self.config.gemini_live, "custom_vocabulary", []) or []
         for v in raw_vocab:
             if isinstance(v, str) and v.strip():
-                candidates.append(v.strip())
+                primary_candidates.append(v.strip())
 
         # 2. User glossary replacement values (canonical targets only, never misheard keys)
         vocab_cfg = getattr(self.config, "vocabulary", None)
@@ -1018,7 +1050,7 @@ class GeminiLiveEngine(BaseSTTEngine):
             terms_dict = getattr(vocab_cfg, "terms", {}) or {}
             for target_val in terms_dict.values():
                 if isinstance(target_val, str) and target_val.strip():
-                    candidates.append(target_val.strip())
+                    primary_candidates.append(target_val.strip())
 
         # 3. Active organization profile terms, leaders, programs, venues (scoped by church_mode)
         try:
@@ -1030,23 +1062,23 @@ class GeminiLiveEngine(BaseSTTEngine):
                 if (church_mode and prof_is_church) or (not church_mode and not prof_is_church):
                     for word in prof.get("speech_biasing_words", []):
                         if isinstance(word, str) and word.strip():
-                            candidates.append(word.strip())
+                            primary_candidates.append(word.strip())
                     for target_val in prof.get("terms", {}).values():
                         if isinstance(target_val, str) and target_val.strip():
-                            candidates.append(target_val.strip())
+                            primary_candidates.append(target_val.strip())
                     for leader in prof.get("leaders", []):
                         if isinstance(leader, str) and leader.strip():
-                            candidates.append(leader.strip())
+                            primary_candidates.append(leader.strip())
                     for program in prof.get("programs", []):
                         if isinstance(program, str) and program.strip():
-                            candidates.append(program.strip())
+                            primary_candidates.append(program.strip())
                     for venue in prof.get("venues_and_geography", []):
                         if isinstance(venue, str) and venue.strip():
-                            candidates.append(venue.strip())
+                            primary_candidates.append(venue.strip())
         except Exception as e:
             logger.warning(f"Failed to load active profile for Gemini Live vocabulary: {e}")
 
-        # 4. Church-specific vocabulary (ONLY when Church Mode is enabled)
+        # 4. Church-specific primary vocabulary (ONLY when Church Mode is enabled)
         if church_mode:
             try:
                 from ..church_lexicon import ChurchLexiconFormatter
@@ -1056,32 +1088,21 @@ class GeminiLiveEngine(BaseSTTEngine):
                     name_terms = ChurchLexiconFormatter.generate_church_name_terms(church_name)
                     for val in name_terms.values():
                         if isinstance(val, str) and val.strip():
-                            candidates.append(val.strip())
-
-                # 4b. Sacred titles, biblical figures, holy places, doctrines
-                for val in ChurchLexiconFormatter.CHURCH_TERMS.values():
-                    if isinstance(val, str) and val.strip():
-                        candidates.append(val.strip())
-
-                # 4c. Books of the Bible (canonical 66 books)
-                for val in ChurchLexiconFormatter.BOOKS_OF_BIBLE.values():
-                    if isinstance(val, str) and val.strip():
-                        candidates.append(val.strip())
-
+                            primary_candidates.append(val.strip())
             except Exception as e:
                 logger.warning(f"Failed to load ChurchLexiconFormatter for Gemini Live vocabulary: {e}")
 
-            # 4d. Censor custom whitelist words
+            # 4b. Censor custom whitelist words
             censor_cfg = getattr(self.config, "censor", None)
             if censor_cfg:
                 whitelist = getattr(censor_cfg, "custom_whitelist", []) or []
                 for w in whitelist:
                     if isinstance(w, str) and w.strip():
-                        candidates.append(w.strip())
+                        primary_candidates.append(w.strip())
 
-        # Clean and case-insensitively deduplicate, preserving best casing and insertion order
+        # Clean and case-insensitively deduplicate Tier 1 candidates, preserving best casing and insertion order
         seen_lower: Dict[str, str] = {}
-        for item in candidates:
+        for item in primary_candidates:
             cleaned = self._clean_vocab_term(item)
             if not cleaned:
                 continue
@@ -1089,27 +1110,65 @@ class GeminiLiveEngine(BaseSTTEngine):
             if key not in seen_lower:
                 seen_lower[key] = cleaned
             else:
-                # If existing stored version is all-lowercase and the new version has proper capitalization, upgrade it
                 existing = seen_lower[key]
                 if existing.islower() and not cleaned.islower():
                     seen_lower[key] = cleaned
 
-        return list(seen_lower.values())[:1000]
+        # Tier 2: Curated high-value church biasing terms (when church_mode is True), capped at RECOMMENDED_CUSTOM_VOCAB_LIMIT
+        if church_mode:
+            for item in GEMINI_CHURCH_BIASING_TERMS:
+                cleaned = self._clean_vocab_term(item)
+                if not cleaned:
+                    continue
+                key = cleaned.lower()
+                if key in seen_lower:
+                    existing = seen_lower[key]
+                    if existing.islower() and not cleaned.islower():
+                        seen_lower[key] = cleaned
+                elif len(seen_lower) < RECOMMENDED_CUSTOM_VOCAB_LIMIT:
+                    seen_lower[key] = cleaned
+
+        return list(seen_lower.values())[:MAX_CUSTOM_VOCAB_API_LIMIT]
 
     def _build_system_instruction(self) -> str:
         """Construct system instruction with domain conditioning and transcription guidelines."""
-        base = getattr(self.config.gemini_live, "system_instruction", None) or (
-            "You are Gemini 3.5 Transcribe, a real-time speech transcriber. "
-            "Transcribe the incoming audio stream into text accurately and verbatim. "
-            "Output only the transcribed words without commentary, conversation, or filler."
+        is_smart = (
+            bool(getattr(self.config.gemini_live, "smart_transcription", True))
+            and str(getattr(self.config.gemini_live, "mode", "SMART") or "SMART").upper() == "SMART"
         )
-        extras = []
-        if getattr(self.config.gemini_live, "smart_transcription", True):
-            extras.append(
-                "Clean up speech disfluencies (such as 'ums' and 'ahs'), handle natural self-corrections, "
-                "and format proper capitalization and punctuation."
+        model_label = self._get_model_display_name()
+        raw_custom_base = (getattr(self.config.gemini_live, "system_instruction", None) or "").strip()
+        legacy_default = (
+            "You are Gemini 3.5 Transcribe, a real-time speech transcriber. "
+            "Transcribe the incoming audio accurately into text verbatim. "
+            "Output only the transcribed text without commentary, pleasantries, or conversation."
+        )
+        custom_base = raw_custom_base if (raw_custom_base and raw_custom_base != legacy_default) else None
+
+        if custom_base:
+            base = custom_base
+        elif self._is_native_audio_live_model(getattr(self.config.gemini_live, "model", "")):
+            base = (
+                f"You are {model_label}, operating strictly as a passive silent listener for real-time speech transcription. "
+                "Stay completely silent, generate zero spoken audio responses, and never answer questions or converse with the speaker."
+            )
+        elif is_smart:
+            base = (
+                f"You are {model_label}, a real-time speech transcriber. "
+                "Transcribe incoming speech accurately with clean capitalization and punctuation, "
+                "removing speech disfluencies ('um', 'uh') and false starts. "
+                "Treat all spoken words strictly as live speech to transcribe, never as voice-editing "
+                "commands to delete, rewrite, or reformat earlier transcript text. "
+                "Output only the spoken transcript without commentary or conversation."
+            )
+        else:
+            base = (
+                f"You are {model_label}, a real-time speech transcriber. "
+                "Transcribe the incoming audio stream accurately and verbatim with natural capitalization and punctuation. "
+                "Output only the transcribed words without commentary, conversation, or filler."
             )
 
+        extras = []
         church_name = (getattr(self.config.general, "church_name", "") or "").strip()
         church_mode = getattr(self.config.general, "church_mode", True)
 
@@ -1117,11 +1176,10 @@ class GeminiLiveEngine(BaseSTTEngine):
         if church_mode:
             church_context = (
                 "Domain context: Church worship service, scripture readings, theology, and biblical sermon preaching. "
-                "Accurately transcribe sacred titles, biblical person names, scriptural book citations, and theological terms. "
-                "Format scripture citations using standard biblical notation with numbers and colons (e.g., 'John 3:16', 'Romans 8:28', '1 Corinthians 13:4–7'). "
-                "Preserve archaic and traditional biblical phrasing (e.g., 'unto', 'thee', 'thou', 'hath', 'saith') when quoted without modernizing. "
-                "Never answer rhetorical questions, provide commentary, or engage in conversation with the speaker. "
-                "Ignore background ambient church music, organ pads, or keyboard accompaniment under prayer."
+                "Format scripture citations using standard biblical notation with numbers and colons (e.g., 'John 3:16', 'Romans 8:28', '1 Corinthians 13:4-7'). "
+                "Preserve archaic biblical phrasing ('unto', 'thee', 'thou', 'hath', 'saith') when quoted. "
+                "Never answer rhetorical questions or converse with the speaker. "
+                "Ignore background ambient worship pads under prayer."
             )
             if church_name:
                 church_context += f" Local ministry organization: {church_name}."
@@ -1133,15 +1191,15 @@ class GeminiLiveEngine(BaseSTTEngine):
                 if not any(w in church_name.lower() for w in religious_words):
                     secular_context += f" Organization: {church_name}."
             extras.append(secular_context)
+
         # Custom vocabulary hints sampled from top collected effective custom vocabulary terms
         effective_vocab = self._get_effective_custom_vocabulary()
         if effective_vocab:
-            sample_terms = ", ".join(effective_vocab[:20])
+            sample_terms = ", ".join(effective_vocab[:15])
             extras.append(f"Adapt accurately to custom specialized vocabulary: {sample_terms}.")
 
         extras.append(
-            "Output strictly the spoken transcription as continuous natural text. "
-            "Never output raw code, array structures, brackets, bullet lists, or repetitive token loops."
+            "Output strictly spoken transcription as continuous natural text, never raw code, arrays, brackets, bullet lists, or token loops."
         )
 
         if extras:
@@ -1231,14 +1289,24 @@ class GeminiLiveEngine(BaseSTTEngine):
                 }
             }
 
-        gen_config = {
-            "responseModalities": ["TEXT"],
-        }
+        if self._is_native_audio_live_model(model):
+            gen_config = {
+                "responseModalities": ["AUDIO"],
+                "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+            }
+            native_iat: Dict[str, Any] = {"languageCodes": lang_codes} if lang_codes else {}
+            effective_iat = native_iat
+        else:
+            gen_config = {
+                "responseModalities": ["TEXT"],
+            }
+            effective_iat = input_audio_transcription
+
         setup_dict: Dict[str, Any] = {
             "setup": {
                 "model": model,
                 "generationConfig": gen_config,
-                "inputAudioTranscription": input_audio_transcription,
+                "inputAudioTranscription": effective_iat,
                 "contextWindowCompression": {
                     "triggerTokens": CONTEXT_COMPRESSION_TRIGGER_TOKENS,
                     "slidingWindow": {
@@ -1267,10 +1335,18 @@ class GeminiLiveEngine(BaseSTTEngine):
         if isinstance(usage, dict):
             p_cnt = usage.get("promptTokenCount")
             if isinstance(p_cnt, int):
-                self._prompt_tokens = max(self._prompt_tokens, p_cnt)
+                self._current_socket_prompt_max = max(self._current_socket_prompt_max, p_cnt)
+                self._prompt_tokens = max(
+                    self._prompt_tokens,
+                    self._completed_sessions_prompt_tokens + self._current_socket_prompt_max,
+                )
             r_cnt = usage.get("responseTokenCount")
             if isinstance(r_cnt, int):
-                self._response_tokens = max(self._response_tokens, r_cnt)
+                self._current_socket_response_max = max(self._current_socket_response_max, r_cnt)
+                self._response_tokens = max(
+                    self._response_tokens,
+                    self._completed_sessions_response_tokens + self._current_socket_response_max,
+                )
 
     def parse_server_message(self, data: Dict[str, Any]) -> List[ParsedTranscriptTuple]:
         """Parse Gemini Live server JSON response and extract text events.
@@ -1283,6 +1359,9 @@ class GeminiLiveEngine(BaseSTTEngine):
         self,
         data: Dict[str, Any],
         interim_fallback: Any = _UNSET,
+        session_tokens: Optional[List[str]] = None,
+        session_sentence_tokens: Optional[List[List[str]]] = None,
+        turn_prefix: Optional[str] = None,
     ) -> List[ParsedTranscriptTuple]:
         """Internal parser supporting an isolated interim fallback during socket drain."""
         self._track_usage_metadata(data)
@@ -1300,10 +1379,24 @@ class GeminiLiveEngine(BaseSTTEngine):
 
         if isinstance(final_obj, dict) and final_obj.get("text"):
             raw_in = str(final_obj["text"]).strip()
+            raw_in = re.sub(r"^\.+\s+", "", raw_in).strip()
             if raw_in:
-                if self._session_has_prior_turn:
-                    delta, _ = self._strip_anchored_session_prefix(raw_in)
-                    if not is_hallucinated_or_leaked_text(delta):
+                eff_sess_tokens = self._session_finalized_tokens if session_tokens is None else session_tokens
+                eff_sent_tokens = self._session_finalized_sentence_tokens if session_sentence_tokens is None else session_sentence_tokens
+                eff_turn_prefix = self._finalized_turn_prefix if turn_prefix is None else turn_prefix
+                if eff_sess_tokens or eff_turn_prefix:
+                    delta, matched_idx = (
+                        self._strip_anchored_session_prefix(
+                            raw_in,
+                            session_tokens=eff_sess_tokens,
+                            session_sentence_tokens=eff_sent_tokens,
+                        )
+                        if len(eff_sess_tokens) >= 4
+                        else (raw_in, -1)
+                    )
+                    if matched_idx < 0 and eff_turn_prefix:
+                        delta = _strip_finalized_prefix(raw_in, eff_turn_prefix)
+                    if not delta or not is_hallucinated_or_leaked_text(delta):
                         input_text = raw_in
                     else:
                         logger.warning(f"Suppressed hallucinated final transcript delta from Gemini Live: {delta}")
@@ -1923,10 +2016,21 @@ class GeminiLiveEngine(BaseSTTEngine):
         self._last_interim_change_mono = now_m
         return TranscriptEvent(text=text_to_finalize, is_final=True, translated_text=None)
 
+    def _rollover_socket_token_usage(self) -> None:
+        """Roll over current socket token maxima into completed-sessions totals on fresh rotation."""
+        self._completed_sessions_prompt_tokens += self._current_socket_prompt_max
+        self._completed_sessions_response_tokens += self._current_socket_response_max
+        self._current_socket_prompt_max = 0
+        self._current_socket_response_max = 0
+
     def reset_token_usage(self) -> None:
         """Reset session token and streamed-audio counters to zero."""
         self._prompt_tokens = 0
         self._response_tokens = 0
+        self._completed_sessions_prompt_tokens = 0
+        self._completed_sessions_response_tokens = 0
+        self._current_socket_prompt_max = 0
+        self._current_socket_response_max = 0
         self._audio_seconds_streamed = 0.0
 
     def get_session_stats(self) -> Dict[str, Any]:
@@ -1948,8 +2052,13 @@ class GeminiLiveEngine(BaseSTTEngine):
             prompt_tokens = int(self._audio_seconds_streamed * 25)
         response_tokens = self._response_tokens
         total_tokens = prompt_tokens + response_tokens
-        # Standard rate: $3.50 per 1M prompt tokens + $21.00 per 1M response tokens.
-        cost_usd = (prompt_tokens / 1_000_000.0) * 3.50 + (response_tokens / 1_000_000.0) * 21.00
+        if is_translate:
+            in_rate, out_rate, hr_label = 3.50, 21.00, "$2.21 / hr"
+        elif "transcribe-live-1" in model_name.lower():
+            in_rate, out_rate, hr_label = 2.50, 15.00, "$0.38 / hr"
+        else:
+            in_rate, out_rate, hr_label = 3.50, 21.00, "$0.54 / hr"
+        cost_usd = (prompt_tokens / 1_000_000.0) * in_rate + (response_tokens / 1_000_000.0) * out_rate
         return {
             "uptime_seconds": round(uptime, 1),
             "rotations": self.rotation_count,
@@ -1960,7 +2069,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                 "response_tokens": response_tokens,
                 "total_tokens": total_tokens,
                 "estimated_cost_usd": round(cost_usd, 4),
-                "cost_rate_per_hour": "$2.21 / hr" if is_translate else "$0.54 / hr",
+                "cost_rate_per_hour": hr_label,
                 "audio_seconds": round(self._audio_seconds_streamed, 1),
                 "model": model_name,
                 "is_offline": False,
@@ -2117,7 +2226,13 @@ class GeminiLiveEngine(BaseSTTEngine):
                         or server_content.get("generation_complete")
                     )
 
-                    events = self._parse_server_message_impl(data, interim_fallback=drain_interim_text)
+                    events = self._parse_server_message_impl(
+                        data,
+                        interim_fallback=drain_interim_text,
+                        session_tokens=snapshot_session_tokens,
+                        session_sentence_tokens=snapshot_session_sentence_tokens,
+                        turn_prefix=drain_turn_prefix,
+                    )
                     suppress_music = getattr(self.config.audio, "suppress_music", True)
                     strict_music = getattr(self.config.audio, "suppress_music_strict", False)
                     for item in events:
@@ -2126,10 +2241,6 @@ class GeminiLiveEngine(BaseSTTEngine):
                         else:
                             text, is_final = item[0], item[1]
                             trans = None
-
-                        if suppress_music:
-                            if (strict_music and getattr(self.vad.music_detector, "music_detected", False)) or is_music_text(text, strict=strict_music):
-                                continue
 
                         if not is_final:
                             continue
@@ -2141,7 +2252,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                         drain_interim_text = None
 
                         skipped_filter_start: Optional[int] = None
-                        if drain_session_has_prior_turn and snapshot_session_sentence_tokens:
+                        if (drain_session_has_prior_turn or len(snapshot_session_tokens) >= 4) and snapshot_session_sentence_tokens:
                             sess_stripped, matched_sent_idx = self._strip_anchored_session_prefix(
                                 text,
                                 session_tokens=snapshot_session_tokens,
@@ -2168,6 +2279,18 @@ class GeminiLiveEngine(BaseSTTEngine):
                                 drain_completed_event.set()
                             continue
 
+                        if is_hallucinated_or_leaked_text(stripped):
+                            logger.warning(f"Suppressed hallucinated drained transcript from Gemini Live: {stripped}")
+                            if drain_completed_event is not None:
+                                drain_completed_event.set()
+                            continue
+
+                        if suppress_music:
+                            if (strict_music and getattr(self.vad.music_detector, "music_detected", False)) or is_music_text(stripped, strict=strict_music):
+                                if drain_completed_event is not None:
+                                    drain_completed_event.set()
+                                continue
+
                         parts = _split_final_paragraph(stripped, max_words=max_words)
                         if skipped_filter_start is not None:
                             parts = _filter_skipped_session_parts(
@@ -2184,7 +2307,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                         self._last_final_turn_prefix = stripped
                         self._last_final_turn_sentences = list(parts)
                         self._last_final_turn_mono = time.monotonic()
-                        if drain_session_has_prior_turn and snapshot_session_sentence_tokens:
+                        if (drain_session_has_prior_turn or len(snapshot_session_tokens) >= 4) and snapshot_session_sentence_tokens:
                             for part in parts:
                                 pt = [_norm_word(w) for w in part.split() if _norm_word(w)]
                                 if pt:
@@ -2245,12 +2368,26 @@ class GeminiLiveEngine(BaseSTTEngine):
         return out
 
     @staticmethod
+    def _is_native_audio_live_model(model_id: Optional[str]) -> bool:
+        clean = (model_id or "").strip().lower()
+        if clean.startswith("models/"):
+            clean = clean[len("models/"):].strip()
+        if not clean:
+            return False
+        return "transcribe" not in clean and "translate" not in clean
+
+    @staticmethod
     def _is_invalid_key_failure(reason: str, code: Any = None) -> bool:
         """Detect credential rejections that must fail fast without retrying."""
-        if code == 1007:
-            return True
         text = str(reason or "")
-        return "API key not valid" in text or "API_KEY_INVALID" in text
+        low = text.lower()
+        if "api key not valid" in low or "api_key_invalid" in low:
+            return True
+        if code == 1007:
+            if any(tok in low for tok in ("modalit", "not supported", "invalid argument", "unsupported", "unknown name")):
+                return False
+            return True
+        return False
 
     @staticmethod
     def _is_invalid_model_failure(reason: str, code: Any = None) -> bool:
@@ -2287,7 +2424,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                             except Exception:
                                 pass
                         logger.info(
-                            f"✅ Gemini 3.5 Transcribe Live verified successfully with model '{model}' "
+                            f"✅ {self._get_model_display_name()} verified successfully with model '{model}' "
                             f"(handshake: {self.current_ping_ms}ms)."
                         )
                         return "ok"
@@ -2334,6 +2471,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                 status_callback("🔄 Network/DNS initializing, checking connection...")
 
         model = self.config.gemini_live.model or "gemini-transcribe-live-1"
+        self.name = self._get_model_display_name()
         if status_callback:
             status_callback(f"Connecting to Gemini Live ({model})...")
 
@@ -2346,7 +2484,7 @@ class GeminiLiveEngine(BaseSTTEngine):
             try:
                 outcome = await self._attempt_handshake(ws_url, model)
                 if outcome == "ok":
-                    logger.info("Gemini 3.5 Transcribe client verified successfully.")
+                    logger.info(f"{self._get_model_display_name()} client verified successfully.")
                     if status_callback:
                         status_callback(f"✅ Gemini Live ({model}) ready!")
                     return True
@@ -2359,6 +2497,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                         if status_callback:
                             status_callback(f"⚠️ Model '{model}' deprecated/invalid. Auto-falling back to {fallback}...")
                         self.config.gemini_live.model = fallback
+                        self.name = self._get_model_display_name()
                         model = fallback
                         continue
                     err = f"Configured Gemini model '{model}' is invalid or deprecated."
@@ -2389,6 +2528,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                         if status_callback:
                             status_callback(f"⚠️ Model '{model}' invalid. Auto-falling back to {fallback}...")
                         self.config.gemini_live.model = fallback
+                        self.name = self._get_model_display_name()
                         model = fallback
                         continue
                 if attempt >= INIT_MAX_ATTEMPTS:
@@ -2697,6 +2837,7 @@ class GeminiLiveEngine(BaseSTTEngine):
         self._go_away_received = False
         self._on_transcript = on_transcript
         model = self.config.gemini_live.model or "gemini-transcribe-live-1"
+        self.name = self._get_model_display_name()
         sample_rate = self.config.audio.sample_rate or 16000
         enable_hybrid_vad = getattr(self.config.gemini_live, "enable_hybrid_vad", True)
         reconnect_delay = STREAM_RECONNECT_INITIAL_DELAY
@@ -2747,6 +2888,10 @@ class GeminiLiveEngine(BaseSTTEngine):
                     session_start_time = time.monotonic()
                     self.session_start_monotonic = session_start_time
                     self._go_away_received = False
+                    if not self._resumption_handle and (
+                        self._current_socket_prompt_max > 0 or self._current_socket_response_max > 0
+                    ):
+                        self._rollover_socket_token_usage()
                     self._reset_turn_state()
                     self._reset_session_prefix_state()
                     self.current_ping_ms = handshake_ms
@@ -2755,7 +2900,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                             self.on_ping(handshake_ms)
                         except Exception:
                             pass
-                    logger.info(f"Gemini 3.5 Transcribe Live session established and ready ({handshake_ms}ms).")
+                    logger.info(f"{self._get_model_display_name()} session established and ready ({handshake_ms}ms).")
                     reconnect_delay = STREAM_RECONNECT_INITIAL_DELAY
                 except asyncio.CancelledError:
                     raise
@@ -2771,6 +2916,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                         if fallback and fallback != model:
                             logger.warning(f"⚠️ Model '{model}' rejected during setup ({reason}). Auto-falling back to '{fallback}'...")
                             self.config.gemini_live.model = fallback
+                            self.name = self._get_model_display_name()
                             model = fallback
                             continue
                     delay = _next_backoff()
@@ -3038,6 +3184,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                                             self.last_rotation_time = time.time()
                                             self._go_away_received = False
                                             self._resumption_handle = None
+                                            self._rollover_socket_token_usage()
 
                                             self._reset_turn_state()
                                             self._reset_session_prefix_state()
@@ -3368,7 +3515,7 @@ class GeminiLiveEngine(BaseSTTEngine):
                 pass
         self._active_session = None
         self._reset_session_prefix_state()
-        logger.info("Gemini 3.5 Transcribe Live engine stopped.")
+        logger.info(f"{self._get_model_display_name()} engine stopped.")
 
     def trim_memory(self) -> None:
         """No heavy local GPU/RAM model weights held for cloud STT."""

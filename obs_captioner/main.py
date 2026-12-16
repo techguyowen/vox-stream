@@ -275,7 +275,9 @@ def get_model_detail(cfg: AppConfig, eng_override: Optional[str] = None) -> str:
     elif eng == "google_stt":
         return f"Google Cloud Speech v2 ({cfg.google_stt.model or 'latest_long'})"
     elif eng == "gemini_live":
-        return f"Gemini 3.5 Live ({cfg.gemini_live.model})"
+        from .gemini_models import format_gemini_model_display_name
+        model_id = (cfg.gemini_live.model or "gemini-transcribe-live-1").strip()
+        return f"{format_gemini_model_display_name(model_id)} ({model_id})"
     elif eng in ("bandwidth", "labs.bandwidth.com", "bandwidth_labs"):
         return "Bandwidth Labs Live STT (Real-Time Cloud)"
     elif eng in ("sherpa", "sherpa_onnx", "zipformer"):

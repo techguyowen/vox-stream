@@ -1340,7 +1340,7 @@ class TestConfigAndEngines(unittest.TestCase):
 
         # Test system instruction generation
         instructions = eng_gemini._build_system_instruction()
-        self.assertIn("Gemini 3.5 Transcribe", instructions)
+        self.assertIn("Gemini Transcribe Live 1", instructions)
         self.assertIn("custom specialized vocabulary", instructions)
 
         cfg.general.engine = "google_web"
@@ -1543,8 +1543,8 @@ class TestConfigAndEngines(unittest.TestCase):
         for mishearing in acoustic_mishearings:
             self.assertNotIn(mishearing, vocab)
 
-        # 6. Verify total list length obeys 1000 limit
-        self.assertLessEqual(len(vocab), 1000)
+        # 6. Verify total list length obeys 100 limit
+        self.assertLessEqual(len(vocab), 100)
 
     def test_gemini_live_system_instruction_church_context(self):
         """Verify Gemini Live system instruction injects church domain context when active."""
@@ -2156,8 +2156,8 @@ class TestGeminiTokenUsage(unittest.TestCase):
         tu = engine.get_session_stats()["token_usage"]
         self.assertEqual(tu["prompt_tokens"], 3000)  # 120s * ~25 audio tok/s
         self.assertEqual(tu["total_tokens"], 3000)
-        self.assertEqual(tu["estimated_cost_usd"], round(3000 / 1e6 * 3.50, 4))
-        self.assertEqual(tu["cost_rate_per_hour"], "$0.54 / hr")
+        self.assertEqual(tu["estimated_cost_usd"], round(3000 / 1e6 * 2.50, 4))
+        self.assertEqual(tu["cost_rate_per_hour"], "$0.38 / hr")
 
     def test_translate_model_rate(self):
         engine = self._make_engine("gemini-3.5-live-translate-preview")
@@ -2169,6 +2169,14 @@ class TestGeminiTokenUsage(unittest.TestCase):
         engine._prompt_tokens = 1_000_000
         engine._response_tokens = 1_000_000
         tu = engine.get_session_stats()["token_usage"]
+        self.assertEqual(tu["estimated_cost_usd"], 17.5)
+
+    def test_legacy_35_transcribe_live_rate(self):
+        engine = self._make_engine("gemini-3.5-transcribe-live")
+        engine._prompt_tokens = 1_000_000
+        engine._response_tokens = 1_000_000
+        tu = engine.get_session_stats()["token_usage"]
+        self.assertEqual(tu["cost_rate_per_hour"], "$0.54 / hr")
         self.assertEqual(tu["estimated_cost_usd"], 24.5)
 
     def test_reset_token_usage(self):
@@ -6974,7 +6982,9 @@ class TestGeminiInterimBeyondFinal(unittest.TestCase):
         )
 
     def test_distinct_model_turn_interim_is_kept(self):
-        engine = self._engine()
+        cfg = AppConfig()
+        cfg.gemini_live.model = "gemini-3.1-flash-live-preview"
+        engine = GeminiLiveEngine(cfg)
         data = {
             "serverContent": {
                 "inputTranscription": {"text": "Hello world."},
@@ -8506,6 +8516,7 @@ class TestGeminiLiveAudioDataCallback(unittest.TestCase):
         from obs_captioner.engines.gemini_live import GeminiLiveEngine
 
         cfg = AppConfig()
+        cfg.gemini_live.model = "gemini-3.1-flash-live-preview"
         engine = GeminiLiveEngine(cfg)
 
         received_chunks = []
@@ -8552,6 +8563,7 @@ class TestGeminiLiveAudioDataCallback(unittest.TestCase):
         from obs_captioner.config import AppConfig
         from obs_captioner.engines.gemini_live import GeminiLiveEngine
 
+        cfg = AppConfig()
         cfg = AppConfig()
         engine = GeminiLiveEngine(cfg)
 
