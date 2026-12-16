@@ -6316,6 +6316,61 @@ class TestGeminiModelsAndSanitization(unittest.TestCase):
         fb_trans = get_fallback_model_id("gemini-custom-translate-old")
         self.assertEqual(fb_trans, "gemini-3.5-live-translate-preview")
 
+    def test_transcribe_catalog_and_scanner_exclude_voice_and_batch_models(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from obs_captioner.gemini_models import DEFAULT_TRANSCRIBE_MODELS, scan_gemini_models
+
+        default_ids = [m["id"] for m in DEFAULT_TRANSCRIBE_MODELS]
+        self.assertIn("gemini-transcribe-live-1", default_ids)
+        self.assertIn("gemini-3.5-transcribe-live", default_ids)
+        for excluded in (
+            "gemini-live-1",
+            "gemini-4-live",
+            "gemini-3.1-flash-live-preview",
+            "gemini-3.5-transcribe",
+        ):
+            self.assertNotIn(excluded, default_ids)
+
+        payload = {
+            "models": [
+                {"name": "models/gemini-transcribe-live-1", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                {"name": "models/gemini-3.5-transcribe-live", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                {"name": "models/gemini-transcribe-1", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-transcribe", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-live-1", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                {"name": "models/gemini-4-live", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                {"name": "models/gemini-3.1-flash-live-preview", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                {"name": "models/gemini-4-live-translate", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+            ]
+        }
+
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.json = AsyncMock(return_value=payload)
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
+
+        mock_session = MagicMock()
+        mock_session.get = MagicMock(return_value=mock_resp)
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("obs_captioner.gemini_models.check_gemini_dns_liveness", AsyncMock(return_value=True)), \
+             patch("obs_captioner.gemini_models.aiohttp.ClientSession", return_value=mock_session):
+            scanned = asyncio.run(scan_gemini_models("AIzaSyValidDummyKey123456", force_refresh=True))
+
+        scanned_transcribe_ids = {m["id"] for m in scanned["transcribe_models"]}
+        self.assertEqual(
+            scanned_transcribe_ids,
+            {
+                "gemini-transcribe-live-1",
+                "gemini-3.5-transcribe-live",
+                "gemini-3.5-transcribe-live-preview",
+            },
+        )
+
 
 class TestAudioColdBootSettleDelay(unittest.TestCase):
     def test_find_audio_device_settles_and_finds_device(self):

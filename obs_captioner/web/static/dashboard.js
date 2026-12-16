@@ -6878,19 +6878,6 @@ async function fetchGeminiModels(forceScan = false) {
             });
             modelSelect.appendChild(grpTranslate);
 
-            // 3. General generation models group
-            const grpGen = document.createElement("optgroup");
-            grpGen.label = "✨ General Generation Models (Legacy/Hybrid)";
-            (data.general_models || []).forEach(m => {
-                const opt = document.createElement("option");
-                opt.value = m.id;
-                let label = m.name || m.id;
-                if (m.is_deprecated) label += " (⚠️ Deprecated)";
-                opt.textContent = label;
-                grpGen.appendChild(opt);
-            });
-            modelSelect.appendChild(grpGen);
-
             // Restore selection or default
             modelSelect.value = currentSelected;
             if (!modelSelect.value && modelSelect.options.length > 0) {

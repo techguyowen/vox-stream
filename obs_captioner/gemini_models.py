@@ -50,17 +50,17 @@ KNOWN_GEMINI_DEPRECATIONS: Dict[str, Dict[str, Any]] = {
     },
     "gemini-live-2.5-flash-preview": {
         "shutdown_date": "December 9, 2025",
-        "recommended_replacement": "gemini-3.1-flash-live-preview",
+        "recommended_replacement": "gemini-transcribe-live-1",
         "status": "shutdown",
         "category": "live",
-        "notice": "Shutdown December 9, 2025. Replacement: gemini-3.1-flash-live-preview.",
+        "notice": "Shutdown December 9, 2025. Replacement: gemini-transcribe-live-1.",
     },
     "gemini-2.5-flash-native-audio-preview-12-2025": {
         "shutdown_date": "2026",
-        "recommended_replacement": "gemini-3.1-flash-live-preview",
+        "recommended_replacement": "gemini-transcribe-live-1",
         "status": "deprecated",
         "category": "live",
-        "notice": "Preview model deprecated. Replacement: gemini-3.1-flash-live-preview.",
+        "notice": "Preview model deprecated. Replacement: gemini-transcribe-live-1.",
     },
     "gemini-2.0-flash-lite-preview": {
         "shutdown_date": "December 9, 2025",
@@ -145,38 +145,6 @@ DEFAULT_TRANSCRIBE_MODELS: List[Dict[str, Any]] = [
         "id": "gemini-3.5-transcribe-live-preview",
         "name": "Gemini 3.5 Transcribe Live Preview",
         "description": "Enterprise agent preview endpoint for live streaming transcription.",
-        "is_live": True,
-        "is_default": False,
-        "is_deprecated": False,
-    },
-    {
-        "id": "gemini-3.5-transcribe",
-        "name": "Gemini 3.5 Transcribe (Batch Audio)",
-        "description": "Accurate non-streaming batch audio transcription model.",
-        "is_live": False,
-        "is_default": False,
-        "is_deprecated": False,
-    },
-    {
-        "id": "gemini-3.1-flash-live-preview",
-        "name": "Gemini 3.1 Flash Live Preview (Voice Agent)",
-        "description": "Next-generation low-latency multimodal realtime audio model.",
-        "is_live": True,
-        "is_default": False,
-        "is_deprecated": False,
-    },
-    {
-        "id": "gemini-live-1",
-        "name": "Gemini Live 1 (Native Audio Live)",
-        "description": "Low-latency native-audio Gemini Live model for real-time speech transcription.",
-        "is_live": True,
-        "is_default": False,
-        "is_deprecated": False,
-    },
-    {
-        "id": "gemini-4-live",
-        "name": "Gemini 4 Live (Native Audio Live)",
-        "description": "Gemini 4 native-audio Live model for real-time speech transcription.",
         "is_live": True,
         "is_default": False,
         "is_deprecated": False,
@@ -388,19 +356,17 @@ async def scan_gemini_models(api_key: Optional[str] = None, force_refresh: bool 
                             "recommended_replacement": dep_info["recommended_replacement"] if dep_info else "",
                         }
 
-                        # 1. Transcribe models: matches 'transcribe' in id or description
-                        if "transcribe" in model_id.lower() or "transcribe" in description.lower():
+                        is_bidi_live = ("bidiGenerateContent" in gen_methods) or ("live" in model_id.lower())
+                        # 1. Transcribe models: dedicated Live WebSocket STT only
+                        if ("transcribe" in model_id.lower() or "transcribe" in description.lower()) and is_bidi_live:
                             transcribe_found.append(item)
                         # 2. Live Translate models: matches 'translate' in id or description
-                        elif "translate" in model_id.lower() or "translation" in description.lower():
+                        elif ("translate" in model_id.lower() or "translation" in description.lower()) and is_bidi_live:
                             translate_found.append(item)
-                        # 3. Live agent models: 'live' in id
-                        elif "live" in model_id.lower() and "bidiGenerateContent" in gen_methods:
-                            transcribe_found.append(item)
-                        # 4. General generation models
+                        # 3. General generation models
                         elif "generateContent" in gen_methods:
                             # Prioritize gemini models
-                            if model_id.startswith("gemini"):
+                            if model_id.startswith("gemini") and "transcribe" not in model_id.lower():
                                 general_found.append(item)
 
                     # Ensure standard canonical models exist in list even if not explicitly returned by API
